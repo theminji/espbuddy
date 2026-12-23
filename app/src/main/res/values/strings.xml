@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">BotBridge</string>
+    <string name="nav_console">Console</string>
+    <string name="nav_voice">Voice Lab</string>
+    <string name="nav_api">ESP32 API</string>
+    <string name="notification_channel_name">ESP32 Bridge API</string>
+    <string name="notification_channel_desc">Keeps the local Wi-Fi HTTP API server alive for ESP32 devices.</string>
+    <string name="notification_title">BotBridge API Running</string>
+    <string name="action_stop_server">Stop Server</string>
+    <string name="action_send">Send</string>
+    <string name="action_speak">Speak</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_copy_snippet">Copy Snippet</string>
+    <string name="action_import_onnx">Import .onnx Model</string>
+    <string name="action_download_nano">Download Gemini Nano</string>
+    <string name="action_check_nano">Re-check AICore</string>
+    <string name="hint_prompt_input">Ask your robot buddy or test TTS...</string>
+    <string name="cd_mic_button">Start or stop voice transcription</string>
+    <string name="cd_send_button">Send message to pipeline</string>
+    <string name="cd_robot_face">Animated virtual ESP32 robot face display</string>
+    <string name="cd_play_audio">Replay robot voice audio</string>
+    <string name="cd_delete_model">Remove imported model</string>
+    <string name="cd_lab_banner">Desk robot companion connected to an ESP32 OLED board</string>
+</resources>

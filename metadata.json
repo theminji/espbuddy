@@ -1,0 +1,6 @@
+{
+  "name": "BotBridge",
+  "description": "On-device Gemini Nano, speech-to-text, cheerful robot TTS DSP, and local HTTP API bridge for ESP32 display companions with a built-in virtual ESP32 screen simulator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
