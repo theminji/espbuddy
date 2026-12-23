@@ -2,6 +2,7 @@
     <string name="app_name">BotBridge</string>
     <string name="nav_console">Console</string>
     <string name="nav_voice">Voice Lab</string>
+    <string name="nav_ble">BLE</string>
     <string name="nav_api">ESP32 API</string>
     <string name="notification_channel_name">ESP32 Bridge API</string>
     <string name="notification_channel_desc">Keeps the local Wi-Fi HTTP API server alive for ESP32 devices.</string>

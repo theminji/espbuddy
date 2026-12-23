@@ -328,7 +328,10 @@ data class BotSettings(
     val toolsEnabled: Boolean = true,
     val vadConfig: com.example.audio.VadConfig = com.example.audio.VadConfig(),
     val keepAwakeLock: Boolean = true,
-    val autoStartServer: Boolean = false
+    val autoStartServer: Boolean = false,
+    val bleAutoReconnect: Boolean = true,
+    val bleLastDeviceAddress: String = "",
+    val bleLastDeviceName: String = ""
 ) {
     val allPresets: List<SavedVoicePreset>
         get() = BUILT_IN_PRESETS + customPresets

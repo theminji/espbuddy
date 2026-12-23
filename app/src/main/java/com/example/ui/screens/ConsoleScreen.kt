@@ -71,6 +71,8 @@ import com.example.R
 import com.example.audio.SttUiState
 import com.example.audio.VadState
 import com.example.audio.VadTelemetry
+import com.example.ble.BleConnectionState
+import com.example.ble.BleUiState
 import com.example.data.BotSettings
 import com.example.data.ChatTurn
 import com.example.data.DisplayStyle
@@ -93,6 +95,7 @@ fun ConsoleScreen(
     sttState: SttUiState,
     vadTelemetry: VadTelemetry,
     serverState: ServerState,
+    bleState: BleUiState,
     displayFrame: EspDisplayFrame,
     turns: List<ChatTurn>,
     isBusy: Boolean,
@@ -108,6 +111,7 @@ fun ConsoleScreen(
     onSelectPreset: (SavedVoicePreset) -> Unit,
     onCheckNano: () -> Unit,
     onDownloadNano: () -> Unit,
+    onOpenBleTab: () -> Unit,
     onOpenApiTab: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -159,8 +163,46 @@ fun ConsoleScreen(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                val bleColor = when (bleState.connectionState) {
+                    BleConnectionState.READY -> SignalGreen
+                    BleConnectionState.SCANNING,
+                    BleConnectionState.CONNECTING,
+                    BleConnectionState.DISCOVERING,
+                    BleConnectionState.SUBSCRIBING,
+                    BleConnectionState.WAITING_RECONNECT -> SignalBlue
+                    BleConnectionState.ERROR -> StatusError
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Surface(
+                    onClick = onOpenBleTab,
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+                        .testTag("ble_status_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(bleColor)
+                        )
+                        Text(
+                            text = if (bleState.connectionState == BleConnectionState.READY) "BLE ON" else "BLE",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = bleColor
+                        )
+                    }
+                }
+
                 Surface(
                     onClick = onOpenApiTab,
                     shape = RoundedCornerShape(6.dp),
@@ -170,9 +212,9 @@ fun ConsoleScreen(
                         .testTag("api_status_pill")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -181,7 +223,7 @@ fun ConsoleScreen(
                                 .background(if (serverState.isRunning) SignalGreen else MaterialTheme.colorScheme.onSurfaceVariant)
                         )
                         Text(
-                            text = if (serverState.isRunning) ":${serverState.port}" else "API OFF",
+                            text = if (serverState.isRunning) ":${serverState.port}" else "HTTP",
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (serverState.isRunning) SignalGreen else MaterialTheme.colorScheme.onSurfaceVariant

@@ -2,6 +2,7 @@ package com.example.service
 
 import android.content.Context
 import android.util.Base64
+import com.example.ai.ChatPipeline
 import com.example.ai.GeminiNanoEngine
 import com.example.ai.RobotTools
 import com.example.ai.SystemPromptBuilder
@@ -217,75 +218,31 @@ class EspLocalHttpServer(
         }
 
         val settings = BridgeStateHolder.latestSettings
-        val matchedPreset = if (req.preset != null) {
-            settings.allPresets.firstOrNull {
-                it.id.equals(req.preset, ignoreCase = true) || it.name.equals(req.preset, ignoreCase = true)
-            }
-        } else null
-        val dsp = matchedPreset?.dsp ?: settings.dspParams
-        val basePrompt = matchedPreset?.systemPrompt ?: settings.robotPersona
-        val effectivePrompt = SystemPromptBuilder.buildEffectivePrompt(
-            basePrompt = basePrompt,
-            defaultCity = settings.defaultCity,
-            includeTools = settings.toolsEnabled
-        )
+        val chatResult = runBlocking {
+            ChatPipeline.runChatText(
+                appContext = appContext,
+                nanoEngine = nanoEngine,
+                settings = settings,
+                inputText = inputText,
+                presetQuery = req.preset,
+                ttsOnly = req.tts_only
+            )
+        }
 
-        var llmMs = 0L
-        var usedNano = false
-        var toolUsed: String? = null
-
-        val directTool = if (!req.tts_only && settings.toolsEnabled) {
-            RobotTools.detectDirectTool(inputText)
-        } else null
-
-        val replyText = if (directTool != null) {
-            val toolResult = runBlocking {
-                RobotTools.execute(appContext, directTool, settings.defaultCity)
-            }
-            toolUsed = toolResult.toolName
-            toolResult.spokenReply
-        } else if (!req.tts_only && nanoEngine.state.value is NanoModelState.Available) {
-            val l0 = System.currentTimeMillis()
-            val generated = runCatching {
-                runBlocking {
-                    nanoEngine.generateReplyStreaming(inputText, effectivePrompt) {}
-                }
-            }.getOrNull()
-            val modelTool = if (settings.toolsEnabled && generated != null) {
-                RobotTools.parseToolLine(generated)
-            } else null
-
-            val resolved = if (modelTool != null) {
-                val toolResult = runBlocking {
-                    RobotTools.execute(appContext, modelTool, settings.defaultCity)
-                }
-                toolUsed = toolResult.toolName
-                toolResult.spokenReply
-            } else {
-                generated
-            }
-            llmMs = System.currentTimeMillis() - l0
-            if (!resolved.isNullOrBlank()) {
-                usedNano = true
-                resolved
-            } else if (settings.ttsDirectFallback) {
-                inputText
-            } else {
-                val err = """{"error":"Gemini Nano failed to generate a reply"}"""
-                recordLog("POST", "/api/chat", 503, clientIp, "Nano failed", startedAt, err.length)
-                return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE, "application/json", err)
-            }
-        } else if (req.tts_only || settings.ttsDirectFallback) {
-            inputText
-        } else {
-            val status = nanoEngine.statusCodeLabel()
+        if (chatResult.errorMessage != null) {
             val err = buildJsonObject {
-                put("error", "Gemini Nano is $status on this phone")
+                put("error", chatResult.errorMessage)
                 put("hint", "Pass \"tts_only\": true to synthesize robot audio directly.")
             }.toString()
-            recordLog("POST", "/api/chat", 503, clientIp, "Nano $status", startedAt, err.length)
+            recordLog("POST", "/api/chat", 503, clientIp, "Nano ${nanoEngine.statusCodeLabel()}", startedAt, err.length)
             return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE, "application/json", err)
         }
+
+        val dsp = chatResult.matchedPreset?.dsp ?: settings.dspParams
+        val replyText = chatResult.replyText
+        val llmMs = chatResult.llmMs
+        val usedNano = chatResult.usedGeminiNano
+        val toolUsed = chatResult.toolUsed
 
         val synth = runBlocking {
             ttsEngine.synthesize(

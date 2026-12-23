@@ -1,6 +1,7 @@
 package com.example.service
 
 import com.example.audio.ProcessedRobotAudio
+import com.example.ble.BleUiState
 import com.example.data.ApiLogEntry
 import com.example.data.BotSettings
 import com.example.data.DisplayStyle
@@ -33,6 +34,9 @@ object BridgeStateHolder {
     private val _apiLogs = MutableStateFlow<List<ApiLogEntry>>(emptyList())
     val apiLogs: StateFlow<List<ApiLogEntry>> = _apiLogs.asStateFlow()
 
+    private val _bleState = MutableStateFlow(BleUiState())
+    val bleState: StateFlow<BleUiState> = _bleState.asStateFlow()
+
     @Volatile
     var latestSettings: BotSettings = BotSettings()
 
@@ -60,6 +64,10 @@ object BridgeStateHolder {
 
     fun updateDisplayFrame(frame: EspDisplayFrame) {
         _displayFrame.value = frame
+    }
+
+    fun updateBleState(state: BleUiState) {
+        _bleState.value = state
     }
 
     fun updateDisplayFromText(

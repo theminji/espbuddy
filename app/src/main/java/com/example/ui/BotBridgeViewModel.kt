@@ -20,6 +20,7 @@ import com.example.audio.SynthesisResult
 import com.example.audio.VadConfig
 import com.example.audio.VadMicMonitor
 import com.example.audio.VadTelemetry
+import com.example.ble.BleUiState
 import com.example.data.ApiLogEntry
 import com.example.data.BotSettings
 import com.example.data.ChatTurn
@@ -106,6 +107,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     val importedModels: StateFlow<List<ImportedOnnxModel>> = onnxManager.models
 
     val serverState: StateFlow<ServerState> = BridgeStateHolder.serverState
+    val bleState: StateFlow<BleUiState> = BridgeStateHolder.bleState
     val displayFrame: StateFlow<EspDisplayFrame> = BridgeStateHolder.displayFrame
     val apiLogs: StateFlow<List<ApiLogEntry>> = BridgeStateHolder.apiLogs
 
@@ -763,6 +765,52 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearLogs() {
         BridgeStateHolder.clearLogs()
+    }
+
+    fun startBleScan() {
+        EspBridgeForegroundService.bleScanStart(getApplication())
+    }
+
+    fun stopBleScan() {
+        EspBridgeForegroundService.bleScanStop(getApplication())
+    }
+
+    fun connectBleDevice(address: String, name: String) {
+        viewModelScope.launch {
+            settingsStore.updateBleLastDevice(address, name)
+        }
+        EspBridgeForegroundService.bleConnect(getApplication(), address, name)
+    }
+
+    fun disconnectBle() {
+        EspBridgeForegroundService.bleDisconnect(getApplication())
+    }
+
+    fun sendBleStartCommand() {
+        EspBridgeForegroundService.bleSendStart(getApplication())
+    }
+
+    fun sendBleTestReply(text: String) {
+        EspBridgeForegroundService.bleSendTestReply(getApplication(), text)
+    }
+
+    fun requestBleBond(address: String) {
+        EspBridgeForegroundService.bleRequestBond(getApplication(), address)
+    }
+
+    fun updateBleAutoReconnect(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.updateBleAutoReconnect(enabled)
+        }
+        EspBridgeForegroundService.bleSetAutoReconnect(getApplication(), enabled)
+    }
+
+    fun clearBleLogs() {
+        EspBridgeForegroundService.bleClearLogs(getApplication())
+    }
+
+    fun refreshBleStatus() {
+        EspBridgeForegroundService.bleRefreshStatus(getApplication())
     }
 
     fun sendLoopbackEsp32Test(testText: String = "ESP32 loopback test message") {

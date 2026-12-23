@@ -13,9 +13,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Router
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Router
@@ -51,6 +53,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.BotBridgeViewModel
+import com.example.ui.screens.BleScreen
 import com.example.ui.screens.ConsoleScreen
 import com.example.ui.screens.EspApiScreen
 import com.example.ui.screens.VoiceLabScreen
@@ -63,6 +66,9 @@ data object ConsoleRoute
 
 @Serializable
 data object VoiceLabRoute
+
+@Serializable
+data object BleRoute
 
 @Serializable
 data object EspApiRoute
@@ -89,6 +95,13 @@ private val NAV_TABS = listOf(
         selectedIcon = Icons.Rounded.GraphicEq,
         unselectedIcon = Icons.Outlined.GraphicEq,
         testTag = "nav_tab_voice"
+    ),
+    NavTab(
+        route = BleRoute,
+        labelRes = R.string.nav_ble,
+        selectedIcon = Icons.Rounded.Bluetooth,
+        unselectedIcon = Icons.Outlined.Bluetooth,
+        testTag = "nav_tab_ble"
     ),
     NavTab(
         route = EspApiRoute,
@@ -130,6 +143,7 @@ fun BotBridgeApp(
     val playbackLevel by viewModel.playbackLevel.collectAsStateWithLifecycle()
     val importedModels by viewModel.importedModels.collectAsStateWithLifecycle()
     val serverState by viewModel.serverState.collectAsStateWithLifecycle()
+    val bleState by viewModel.bleState.collectAsStateWithLifecycle()
     val displayFrame by viewModel.displayFrame.collectAsStateWithLifecycle()
     val apiLogs by viewModel.apiLogs.collectAsStateWithLifecycle()
     val turns by viewModel.turns.collectAsStateWithLifecycle()
@@ -246,6 +260,7 @@ fun BotBridgeApp(
                                 sttState = sttState,
                                 vadTelemetry = vadTelemetry,
                                 serverState = serverState,
+                                bleState = bleState,
                                 displayFrame = displayFrame,
                                 turns = turns,
                                 isBusy = isBusy,
@@ -261,6 +276,7 @@ fun BotBridgeApp(
                                 onSelectPreset = viewModel::selectPreset,
                                 onCheckNano = viewModel::checkGeminiNano,
                                 onDownloadNano = viewModel::downloadGeminiNano,
+                                onOpenBleTab = { navigateToTab(BleRoute) },
                                 onOpenApiTab = { navigateToTab(EspApiRoute) }
                             )
                         }
@@ -293,6 +309,28 @@ fun BotBridgeApp(
                                 onCopiedNotice = { msg ->
                                     uiScope.launch { snackbarHostState.showSnackbar(msg) }
                                 }
+                            )
+                        }
+                    }
+
+                    composable<BleRoute> {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            BleScreen(
+                                settings = settings,
+                                bleState = bleState,
+                                onStartScan = viewModel::startBleScan,
+                                onStopScan = viewModel::stopBleScan,
+                                onConnectDevice = viewModel::connectBleDevice,
+                                onDisconnect = viewModel::disconnectBle,
+                                onSendStart = viewModel::sendBleStartCommand,
+                                onSendTestReply = viewModel::sendBleTestReply,
+                                onRequestBond = viewModel::requestBleBond,
+                                onToggleAutoReconnect = viewModel::updateBleAutoReconnect,
+                                onClearLogs = viewModel::clearBleLogs,
+                                onRefreshStatus = viewModel::refreshBleStatus
                             )
                         }
                     }

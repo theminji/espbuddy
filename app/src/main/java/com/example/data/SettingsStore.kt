@@ -48,6 +48,9 @@ class SettingsStore(private val context: Context) {
         val VAD_AUTO_ASR = booleanPreferencesKey("vad_auto_asr")
         val KEEP_AWAKE_LOCK = booleanPreferencesKey("keep_awake_lock")
         val AUTO_START_SERVER = booleanPreferencesKey("auto_start_server")
+        val BLE_AUTO_RECONNECT = booleanPreferencesKey("ble_auto_reconnect")
+        val BLE_LAST_ADDRESS = stringPreferencesKey("ble_last_address")
+        val BLE_LAST_NAME = stringPreferencesKey("ble_last_name")
     }
 
     val settingsFlow: Flow<BotSettings> = context.botBridgeDataStore.data.map { prefs ->
@@ -92,7 +95,10 @@ class SettingsStore(private val context: Context) {
                 autoTriggerAsr = prefs[Keys.VAD_AUTO_ASR] ?: false
             ),
             keepAwakeLock = prefs[Keys.KEEP_AWAKE_LOCK] ?: true,
-            autoStartServer = prefs[Keys.AUTO_START_SERVER] ?: false
+            autoStartServer = prefs[Keys.AUTO_START_SERVER] ?: false,
+            bleAutoReconnect = prefs[Keys.BLE_AUTO_RECONNECT] ?: true,
+            bleLastDeviceAddress = prefs[Keys.BLE_LAST_ADDRESS].orEmpty(),
+            bleLastDeviceName = prefs[Keys.BLE_LAST_NAME].orEmpty()
         )
     }
 
@@ -219,5 +225,16 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateAutoStartServer(enabled: Boolean) {
         context.botBridgeDataStore.edit { it[Keys.AUTO_START_SERVER] = enabled }
+    }
+
+    suspend fun updateBleAutoReconnect(enabled: Boolean) {
+        context.botBridgeDataStore.edit { it[Keys.BLE_AUTO_RECONNECT] = enabled }
+    }
+
+    suspend fun updateBleLastDevice(address: String, name: String) {
+        context.botBridgeDataStore.edit { prefs ->
+            prefs[Keys.BLE_LAST_ADDRESS] = address
+            prefs[Keys.BLE_LAST_NAME] = name
+        }
     }
 }

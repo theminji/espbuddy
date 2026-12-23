@@ -13,6 +13,31 @@ BotBridge embeds a `NanoHTTPD` HTTP server inside an Android foreground service 
 
 ---
 
+## Native BLE GATT Transport (ESP32-C3 — No Wi-Fi Required)
+
+BotBridge also runs as a **BLE Central / GATT Client** inside the same foreground service (no Bluetooth Classic/SPP). Both BLE and local HTTP can operate independently or simultaneously.
+
+| Field | Value |
+| --- | --- |
+| Device Name | `BotBridge-Robot` |
+| Service UUID | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` |
+| RX Characteristic (Phone → ESP32, Write) | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` |
+| TX Characteristic (ESP32 → Phone, Notify) | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` |
+| CCCD Descriptor | `00002902-0000-1000-8000-00805f9b34fb` |
+
+**Test Handshake & Text Flow:**
+1. Scan filtered strictly by `SERVICE_UUID` and connect over `TRANSPORT_LE`.
+2. Discover services and write `ENABLE_NOTIFICATION_VALUE` to TX CCCD.
+3. After `onDescriptorWrite(GATT_SUCCESS)`, write `START\n` as a single RX write.
+4. Receive UTF-8 prompt from TX (newline-terminated or flushed after 280 ms idle).
+5. Run shared `ChatPipeline.runChatText(...)` (exact same tool routing + Gemini Nano logic as `POST /api/chat`), skipping TTS/audio generation.
+6. Sanitize `reply_text` to printable 7-bit OLED ASCII (newlines replaced with spaces).
+7. Write sequentially in chunks of at most **20 bytes**, awaiting `onCharacteristicWrite` before each next chunk, followed by a single trailing `\n` byte.
+
+> **Production Security:** Use the **Bond device** action in the BLE tab (or firmware-level LE Secure Connections bonding/passkey pairing) before deploying outside local testing.
+
+---
+
 ## Endpoint Summary
 
 | Method | Path | Purpose |

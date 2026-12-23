@@ -80,9 +80,14 @@ Works both via fast deterministic intent matching and compact single-line `TOOL:
   - `onnx-community/Kokoro-82M-v1.0-ONNX` (~90 MB, 24 kHz)
   - `rhasspy/piper-voices` (15–35 MB, native 16 kHz)
 
-### 6. Background Execution & Permissions
-- Embedded `NanoHTTPD` server runs inside `EspBridgeForegroundService` (`foregroundServiceType="dataSync"`).
-- Optional **CPU `PARTIAL_WAKE_LOCK`** and **low-latency `WifiLock`** keep the server responsive with the screen off (controlled via **Keep CPU & Wi-Fi awake** toggle).
+### 6. Native BLE GATT Transport (No Wi-Fi Needed)
+- Acts as a **BLE Central / GATT Client** for `ESP32-C3` (`BotBridge-Robot`) using Nordic UART-style UUIDs (`6E400001-…`, RX `6E400002-…`, TX `6E400003-…`) with zero Classic/SPP dependency.
+- Dedicated **BLE** tab for service-UUID scanning, device picker, bonding control, protocol step indicators, manual `START\n` / chunked ASCII test writes, and packet logs.
+- Sequential callback-awaited GATT queue (`onDescriptorWrite` before `START\n`; `onCharacteristicWrite` between each `<=20`-byte OLED ASCII chunk + trailing `\n`), automatic reconnect when back in range, shared `ChatPipeline` text-only Gemini Nano replies (skipping audio), and extensible `BleTransport.sendBinaryFrame()` hooks for future PCM mic / audio streaming.
+
+### 7. Background Execution & Permissions
+- Embedded `NanoHTTPD` server and `BleGattManager` share `EspBridgeForegroundService` (`foregroundServiceType="dataSync|connectedDevice"`). Either transport can run independently—stopping HTTP does not drop BLE.
+- Optional **CPU `PARTIAL_WAKE_LOCK`** (HTTP or BLE) and **low-latency `WifiLock`** (HTTP only) keep the service responsive with the screen off.
 - Optional **Auto-start API on app open** toggle.
 - Safe `onTimeout(startId, fgsType)` handler for Android 15+ background `dataSync` time limits.
 - **Background execution** card in the **ESP32 API** tab displays live status for:
@@ -97,10 +102,12 @@ Works both via fast deterministic intent matching and compact single-line `TOOL:
 | --- | --- | --- |
 | `INTERNET` | Normal | Local HTTP server & Open-Meteo weather lookup |
 | `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` | Normal | Local LAN IP detection & `WifiLock` |
-| `WAKE_LOCK` | Normal | Keeps HTTP server CPU responsive when screen is off |
-| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_DATA_SYNC` | Normal | Runs background ESP32 API service |
+| `WAKE_LOCK` | Normal | Keeps HTTP server / BLE CPU responsive when screen is off |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_DATA_SYNC` / `FOREGROUND_SERVICE_CONNECTED_DEVICE` | Normal | Runs background HTTP API and BLE GATT client |
+| `BLUETOOTH_SCAN` (`neverForLocation`) / `BLUETOOTH_CONNECT` | Runtime (API 31+) | BLE scanning, GATT connection, and bonding without location |
+| `ACCESS_FINE_LOCATION` | Runtime (API ≤30 only) | Legacy BLE scanning on Android 11 and lower |
 | `RECORD_AUDIO` | Runtime | Phone-mic VAD monitor & `SpeechRecognizer` |
-| `POST_NOTIFICATIONS` | Runtime (API 33+) | Ongoing notification showing server IP/port & Stop action |
+| `POST_NOTIFICATIONS` | Runtime (API 33+) | Ongoing notification showing HTTP/BLE status |
 
 ---
 
