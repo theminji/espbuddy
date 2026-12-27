@@ -2,8 +2,11 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.example.data.DspParams
@@ -56,6 +59,15 @@ class RobotTtsEngine(private val context: Context) {
     private var targetGain: Float = 1.0f
     @Volatile
     private var currentGain: Float = 1.0f
+    private val audioManager by lazy {
+        context.applicationContext.getSystemService(AudioManager::class.java)
+    }
+    @Volatile
+    private var commModeActive: Boolean = false
+    @Volatile
+    private var savedAudioMode: Int = AudioManager.MODE_NORMAL
+    @Volatile
+    private var savedSpeakerphoneOn: Boolean = false
 
     init {
         initializeEngine()
@@ -248,6 +260,10 @@ class RobotTtsEngine(private val context: Context) {
                 .setBufferSizeInBytes(bufSize)
                 .build()
 
+            if (useVoiceCommunication) {
+                enterCommAudioMode()
+            }
+
             player = created
             currentTrack = created
             runCatching { created.setVolume(currentGain.coerceIn(0f, 1f)) }
@@ -302,6 +318,9 @@ class RobotTtsEngine(private val context: Context) {
             currentGain = 1.0f
             levelFlow.value = 0f
             speakingFlow.value = false
+            if (useVoiceCommunication) {
+                restoreCommAudioMode()
+            }
         }
     }
 
@@ -350,6 +369,57 @@ class RobotTtsEngine(private val context: Context) {
         currentTrack = null
         levelFlow.value = 0f
         speakingFlow.value = false
+        restoreCommAudioMode()
+    }
+
+    private fun enterCommAudioMode() {
+        val am = audioManager ?: return
+        if (commModeActive) return
+        runCatching {
+            savedAudioMode = am.mode
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            val hasExternalOutput = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+            }
+            if (!hasExternalOutput) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = am.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) {
+                        am.setCommunicationDevice(speaker)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    savedSpeakerphoneOn = am.isSpeakerphoneOn
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = true
+                }
+            }
+            commModeActive = true
+        }
+    }
+
+    private fun restoreCommAudioMode() {
+        val am = audioManager ?: return
+        if (!commModeActive) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = savedSpeakerphoneOn
+            }
+            am.mode = savedAudioMode
+        }
+        commModeActive = false
     }
 
     fun shutdown() {

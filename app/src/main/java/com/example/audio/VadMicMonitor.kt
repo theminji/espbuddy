@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class VadTelemetry(
     val isMonitoring: Boolean = false,
@@ -34,7 +36,8 @@ data class VadTelemetry(
 class VadMicMonitor(
     private val scope: CoroutineScope,
     private val onSpeechTriggered: () -> Unit,
-    private val onSpeechEnded: () -> Unit
+    private val onSpeechEnded: () -> Unit,
+    private val onUtteranceCaptured: (ByteArray, Int) -> Unit = { _, _ -> }
 ) {
     private val detector = VoiceActivityDetector()
     private var captureJob: Job? = null
@@ -43,6 +46,11 @@ class VadMicMonitor(
 
     private val _telemetry = MutableStateFlow(VadTelemetry())
     val telemetry: StateFlow<VadTelemetry> = _telemetry.asStateFlow()
+
+    companion object {
+        private const val PRE_ROLL_MAX_FRAMES = 25 // ~750 ms pre-roll so first syllable isn't clipped
+        private const val UTTERANCE_MAX_FRAMES = 500 // ~15 s cap
+    }
 
     fun updateConfig(config: VadConfig) {
         detector.config = config
@@ -87,9 +95,19 @@ class VadMicMonitor(
         audioRecord = record
         captureJob = scope.launch(Dispatchers.IO) {
             val frameBuf = ShortArray(frameSize)
+            val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_MAX_FRAMES + 2)
+            val utterance = mutableListOf<ByteArray>()
+            var capturingUtterance = false
             var utterances = _telemetry.value.completedUtterances
             try {
                 record.startRecording()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    _telemetry.value = _telemetry.value.copy(
+                        isMonitoring = false,
+                        error = "Mic busy — could not start VAD."
+                    )
+                    return@launch
+                }
                 _telemetry.value = _telemetry.value.copy(isMonitoring = true, error = null)
 
                 while (isActive) {
@@ -98,6 +116,34 @@ class VadMicMonitor(
 
                     val result = detector.processFrame(frameBuf, read)
                     if (result.triggeredEnd) utterances++
+
+                    if (detector.config.autoTriggerAsr) {
+                        val frameBytes = shortsToLeBytes(frameBuf, read)
+                        if (result.state == VadState.IDLE && !capturingUtterance) {
+                            if (preRoll.size >= PRE_ROLL_MAX_FRAMES) preRoll.removeFirst()
+                            preRoll.addLast(frameBytes)
+                        } else if (!capturingUtterance && (result.state == VadState.ONSET || result.state == VadState.SPEECH)) {
+                            capturingUtterance = true
+                            utterance.clear()
+                            utterance.addAll(preRoll)
+                            utterance.add(frameBytes)
+                        } else if (capturingUtterance) {
+                            if (utterance.size < UTTERANCE_MAX_FRAMES) {
+                                utterance.add(frameBytes)
+                            }
+                            if (result.state == VadState.IDLE && !result.triggeredEnd) {
+                                // False onset (too short to become SPEECH) — fold back into pre-roll
+                                capturingUtterance = false
+                                utterance.clear()
+                                if (preRoll.size >= PRE_ROLL_MAX_FRAMES) preRoll.removeFirst()
+                                preRoll.addLast(frameBytes)
+                            }
+                        }
+                    } else if (capturingUtterance || preRoll.isNotEmpty()) {
+                        capturingUtterance = false
+                        utterance.clear()
+                        preRoll.clear()
+                    }
 
                     _telemetry.value = VadTelemetry(
                         isMonitoring = true,
@@ -117,6 +163,13 @@ class VadMicMonitor(
                         onSpeechTriggered()
                     }
                     if (result.triggeredEnd) {
+                        if (capturingUtterance && utterance.isNotEmpty()) {
+                            val merged = mergeChunks(utterance)
+                            capturingUtterance = false
+                            utterance.clear()
+                            preRoll.clear()
+                            onUtteranceCaptured(merged, sampleRate)
+                        }
                         onSpeechEnded()
                     }
                 }
@@ -147,5 +200,22 @@ class VadMicMonitor(
         }
         audioRecord = null
         _telemetry.value = _telemetry.value.copy(isMonitoring = false, state = VadState.IDLE, isSpeech = false)
+    }
+
+    private fun shortsToLeBytes(src: ShortArray, count: Int): ByteArray {
+        val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until count) bb.putShort(src[i])
+        return bb.array()
+    }
+
+    private fun mergeChunks(chunks: List<ByteArray>): ByteArray {
+        val total = chunks.sumOf { it.size }
+        val out = ByteArray(total)
+        var offset = 0
+        for (c in chunks) {
+            c.copyInto(out, offset)
+            offset += c.size
+        }
+        return out
     }
 }

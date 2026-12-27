@@ -5,7 +5,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +22,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.vosk.Recognizer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.roundToInt
 
@@ -31,8 +31,8 @@ data class BargeInConfig(
     val enabled: Boolean = false,
     val useAecAndNs: Boolean = true,
     val duckVolume: Float = 0.20f,
-    val marginDb: Float = 11.0f,
-    val onsetMs: Int = 280,
+    val marginDb: Float = 8.5f,
+    val onsetMs: Int = 180,
     val confirmTimeoutMs: Long = 1600L,
     val requireKeyword: Boolean = true,
     val stopKeywords: String = DEFAULT_STOP_KEYWORDS,
@@ -78,16 +78,295 @@ data class BargeInTelemetry(
     val error: String? = null
 )
 
+internal enum class BargeInAction {
+    NONE,
+    DUCK,
+    INTERRUPT,
+    RESTORE
+}
+
+internal data class BargeInFrameOutput(
+    val action: BargeInAction,
+    val matchedKeyword: String? = null,
+    val energyDbfs: Float,
+    val thresholdDbfs: Float,
+    val noiseFloorDbfs: Float,
+    val ducked: Boolean,
+    val calibrating: Boolean
+)
+
+/**
+ * Pure-Kotlin real-time frame processor for barge-in detection.
+ *
+ * Extracted from [BargeInEngine] so automated JVM simulations exercise the exact production
+ * bandpass filter, baseline calibration, onset consonant-gap hangover, ducking, and confirmation
+ * logic without needing a physical microphone.
+ */
+internal class BargeInFrameProcessor(
+    private val sampleRate: Int = 16000,
+    private val frameMs: Int = 30,
+    private val aecActive: Boolean = false,
+    initialConfig: BargeInConfig = BargeInConfig()
+) {
+    private val bandpass = SpeechBandpassFilter(sampleRate.toFloat())
+    private val maxFloorDbfs = if (aecActive) -30f else -26f
+    private val vad = VoiceActivityDetector(
+        VadConfig(
+            enabled = true,
+            sampleRate = sampleRate,
+            frameMs = frameMs,
+            marginDb = initialConfig.marginDb,
+            minEnergyDbfs = MIN_BARGE_ENERGY_DBFS,
+            onsetMs = effectiveOnsetMs(initialConfig),
+            endSilenceMs = 500,
+            maxUtteranceMs = 5000,
+            zcrMin = 0.018f,
+            zcrMax = 0.48f,
+            maxNoiseFloorDbfs = maxFloorDbfs,
+            floorUpAlpha = 0.010f,
+            onsetHangoverMs = ONSET_HANGOVER_MS
+        )
+    )
+
+    private var filteredBuf = ShortArray(0)
+    private var calibratedMs = 0L
+    private var calibrationSumDb = 0f
+    private var calibrationCount = 0
+    private var calibrationDone = false
+
+    var isDucked: Boolean = false
+        private set
+    private var duckedSinceMs = 0L
+    private var sustainedSpeechSinceDuckMs = 0L
+    private var duckSilenceStreak = 0
+
+    fun reset(config: BargeInConfig) {
+        vad.config = vad.config.copy(
+            marginDb = config.marginDb,
+            onsetMs = effectiveOnsetMs(config),
+            onsetHangoverMs = ONSET_HANGOVER_MS
+        )
+        vad.reset()
+        bandpass.reset()
+        isDucked = false
+        duckedSinceMs = 0L
+        sustainedSpeechSinceDuckMs = 0L
+        duckSilenceStreak = 0
+        calibratedMs = 0L
+        calibrationSumDb = 0f
+        calibrationCount = 0
+        calibrationDone = false
+    }
+
+    /**
+     * Processes one PCM-16 mono frame.
+     *
+     * @param grammarMatchProvider invoked when ducked and keyword matching is active; returns the
+     *   matched phrase or null. Pass null when Vosk keyword grammar is unavailable or disabled.
+     */
+    fun processFrame(
+        rawSamples: ShortArray,
+        count: Int,
+        nowMs: Long,
+        config: BargeInConfig,
+        grammarActive: Boolean,
+        grammarMatchProvider: (() -> String?)? = null
+    ): BargeInFrameOutput {
+        if (filteredBuf.size < count) {
+            filteredBuf = ShortArray(count)
+        }
+        vad.config = vad.config.copy(
+            marginDb = config.marginDb,
+            onsetMs = effectiveOnsetMs(config),
+            onsetHangoverMs = ONSET_HANGOVER_MS
+        )
+
+        // Light speech-band conditioning (120 Hz - 3.8 kHz) strips rumble/hiss while keeping fundamentals.
+        bandpass.filterInto(rawSamples, filteredBuf, count)
+        val vadRes = vad.processFrame(filteredBuf, count)
+
+        // Calibrate baseline from the first ~270 ms of playback so steady TTS speaker bleed
+        // doesn't immediately false-trigger before the noise floor converges.
+        if (!calibrationDone) {
+            calibratedMs += frameMs
+            calibrationSumDb += vadRes.energyDbfs
+            calibrationCount++
+            if (calibratedMs >= CALIBRATION_MS) {
+                val avgFloor = (calibrationSumDb / calibrationCount.coerceAtLeast(1))
+                    .coerceIn(-70f, maxFloorDbfs)
+                vad.seedNoiseFloor(avgFloor)
+                calibrationDone = true
+            }
+            return BargeInFrameOutput(
+                action = BargeInAction.NONE,
+                matchedKeyword = null,
+                energyDbfs = vadRes.energyDbfs,
+                thresholdDbfs = vadRes.thresholdDbfs,
+                noiseFloorDbfs = vadRes.noiseFloorDbfs,
+                ducked = false,
+                calibrating = true
+            )
+        }
+
+        if (!isDucked) {
+            if (vadRes.triggeredStart) {
+                isDucked = true
+                duckedSinceMs = nowMs
+                sustainedSpeechSinceDuckMs = if (vadRes.isSpeechFrame) frameMs.toLong() else 0L
+                duckSilenceStreak = 0
+                return BargeInFrameOutput(
+                    action = BargeInAction.DUCK,
+                    matchedKeyword = null,
+                    energyDbfs = vadRes.energyDbfs,
+                    thresholdDbfs = vadRes.thresholdDbfs,
+                    noiseFloorDbfs = vadRes.noiseFloorDbfs,
+                    ducked = true,
+                    calibrating = false
+                )
+            }
+            return BargeInFrameOutput(
+                action = BargeInAction.NONE,
+                matchedKeyword = null,
+                energyDbfs = vadRes.energyDbfs,
+                thresholdDbfs = vadRes.thresholdDbfs,
+                noiseFloorDbfs = vadRes.noiseFloorDbfs,
+                ducked = false,
+                calibrating = false
+            )
+        }
+
+        // Once TTS is ducked, speaker echo drops sharply, so relax the confirmation gate and
+        // allow brief syllable gaps so words like "stop", "wait", or "hold on" reliably confirm.
+        val confirmThreshold = (vadRes.thresholdDbfs - DUCK_CONFIRM_MARGIN_RELAX_DB)
+            .coerceAtLeast(MIN_BARGE_ENERGY_DBFS)
+        val isConfirmedVoiceFrame = vadRes.isSpeechFrame || vadRes.energyDbfs >= confirmThreshold
+        if (isConfirmedVoiceFrame) {
+            sustainedSpeechSinceDuckMs += frameMs
+            duckSilenceStreak = 0
+        } else {
+            duckSilenceStreak++
+            if (duckSilenceStreak > DUCK_SILENCE_HANGOVER_FRAMES) {
+                sustainedSpeechSinceDuckMs = (sustainedSpeechSinceDuckMs - frameMs).coerceAtLeast(0L)
+            }
+        }
+
+        val useGrammar = grammarActive && config.requireKeyword && grammarMatchProvider != null
+        val matched: String? = if (useGrammar) {
+            grammarMatchProvider.invoke()
+        } else if (!config.requireKeyword || config.allowVoiceCancelWithoutVosk) {
+            if (sustainedSpeechSinceDuckMs >= FALLBACK_CONFIRM_MS) "voice" else null
+        } else {
+            null
+        }
+
+        if (matched != null) {
+            isDucked = false
+            return BargeInFrameOutput(
+                action = BargeInAction.INTERRUPT,
+                matchedKeyword = matched,
+                energyDbfs = vadRes.energyDbfs,
+                thresholdDbfs = vadRes.thresholdDbfs,
+                noiseFloorDbfs = vadRes.noiseFloorDbfs,
+                ducked = false,
+                calibrating = false
+            )
+        }
+
+        if (nowMs - duckedSinceMs >= config.confirmTimeoutMs) {
+            isDucked = false
+            // Re-seed from current noise floor rather than wiping back down to -54 dBFS
+            val keepFloor = vadRes.noiseFloorDbfs
+            vad.seedNoiseFloor(keepFloor)
+            sustainedSpeechSinceDuckMs = 0L
+            duckSilenceStreak = 0
+            return BargeInFrameOutput(
+                action = BargeInAction.RESTORE,
+                matchedKeyword = null,
+                energyDbfs = vadRes.energyDbfs,
+                thresholdDbfs = vadRes.thresholdDbfs,
+                noiseFloorDbfs = keepFloor,
+                ducked = false,
+                calibrating = false
+            )
+        }
+
+        return BargeInFrameOutput(
+            action = BargeInAction.NONE,
+            matchedKeyword = null,
+            energyDbfs = vadRes.energyDbfs,
+            thresholdDbfs = vadRes.thresholdDbfs,
+            noiseFloorDbfs = vadRes.noiseFloorDbfs,
+            ducked = true,
+            calibrating = false
+        )
+    }
+
+    private fun effectiveOnsetMs(cfg: BargeInConfig): Int {
+        // Keep keyword-free mode snappy enough for single short words like "stop!" or "wait!"
+        return if (!cfg.requireKeyword) {
+            cfg.onsetMs.coerceIn(120, 150)
+        } else {
+            cfg.onsetMs.coerceIn(150, 240)
+        }
+    }
+
+    companion object {
+        const val MIN_BARGE_ENERGY_DBFS = -45f
+        const val CALIBRATION_MS = 270L
+        const val ONSET_HANGOVER_MS = 90
+        const val FALLBACK_CONFIRM_MS = 150L
+        const val DUCK_CONFIRM_MARGIN_RELAX_DB = 4.0f
+        const val DUCK_SILENCE_HANGOVER_FRAMES = 4 // ~120 ms gap tolerance between syllables
+    }
+}
+
+/**
+ * Lightweight 1-pole speech-band filter (~120 Hz HPF + ~3.8 kHz LPF) to strip low desk
+ * thumps and high-frequency hiss while preserving male and female vocal fundamentals.
+ */
+internal class SpeechBandpassFilter(sampleRate: Float) {
+    private val hpRc = 1.0f / (2f * PI.toFloat() * 120f)
+    private val dt = 1.0f / sampleRate
+    private val hpAlpha = hpRc / (hpRc + dt)
+    private val lpRc = 1.0f / (2f * PI.toFloat() * 3800f)
+    private val lpAlpha = dt / (lpRc + dt)
+
+    private var prevIn = 0f
+    private var prevHp = 0f
+    private var prevLp = 0f
+
+    fun reset() {
+        prevIn = 0f
+        prevHp = 0f
+        prevLp = 0f
+    }
+
+    fun filterInto(input: ShortArray, output: ShortArray, count: Int) {
+        for (i in 0 until count) {
+            val x = input[i].toFloat()
+            val hp = hpAlpha * (prevHp + x - prevIn)
+            prevIn = x
+            prevHp = hp
+            val lp = prevLp + lpAlpha * (hp - prevLp)
+            prevLp = lp
+            output[i] = lp.roundToInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
+        }
+    }
+}
+
 /**
  * Hands-free voice barge-in engine designed to avoid self-triggering, noise, and background chat:
  *
  * 1. Echo cancellation: captures via [MediaRecorder.AudioSource.VOICE_COMMUNICATION] with
  *    hardware [AcousticEchoCanceler] + [NoiseSuppressor] when available.
- * 2. Bandpass speech conditioning (220 Hz - 3.6 kHz) + stricter adaptive VAD threshold.
+ * 2. Bandpass speech conditioning (120 Hz - 3.8 kHz) + baseline-calibrated adaptive VAD with
+ *    consonant-gap onset hangover.
  * 3. Two-stage duck-then-cancel: initial post-AEC VAD hit smoothly ducks TTS volume instead
- *    of harshly cutting audio; cancellation only fires once confirmed by the constrained Vosk
- *    stop-word / wake-phrase grammar (rejecting unrelated background conversations), or by
- *    strict sustained-speech fallback if explicitly enabled without Vosk.
+ *    of harshly cutting audio; cancellation fires once confirmed by the constrained Vosk
+ *    stop-word / wake-phrase grammar, or by sustained speech when keyword mode is off or
+ *    no-Vosk fallback is explicitly enabled.
  */
 class BargeInEngine(
     private val scope: CoroutineScope,
@@ -96,6 +375,7 @@ class BargeInEngine(
     private val onInterruptConfirmed: (matchedKeyword: String) -> Unit
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val sessionSeq = AtomicLong(0L)
     private var monitorJob: Job? = null
     @Volatile
     private var audioRecord: AudioRecord? = null
@@ -103,8 +383,6 @@ class BargeInEngine(
     private var activeAec: AcousticEchoCanceler? = null
     @Volatile
     private var activeNs: NoiseSuppressor? = null
-    @Volatile
-    private var activeAgc: AutomaticGainControl? = null
     @Volatile
     private var currentConfig: BargeInConfig = BargeInConfig()
     @Volatile
@@ -119,11 +397,8 @@ class BargeInEngine(
         private const val SAMPLE_RATE = 16000
         private const val FRAME_MS = 30
         private const val PRE_ROLL_FRAMES = 30 // ~900 ms ring buffer so Vosk catches start of "stop"
-        private const val MIN_BARGE_ENERGY_DBFS = -45f
-        private const val FALLBACK_CONFIRM_MS = 240L
-        private const val DUCK_CONFIRM_MARGIN_RELAX_DB = 3.5f
-        private const val DUCK_SILENCE_HANGOVER_FRAMES = 4 // ~120 ms gap tolerance between syllables
         private const val MAX_CONSECUTIVE_READ_ERRORS = 5
+        private const val MAX_ALL_ZERO_FRAMES = 25 // ~750 ms of exact digital zeros warns of mic conflict
     }
 
     fun updateConfig(config: BargeInConfig) {
@@ -144,6 +419,7 @@ class BargeInEngine(
         }
         if (monitorJob?.isActive == true) return
 
+        val mySessionId = sessionSeq.incrementAndGet()
         val frameSamples = ((SAMPLE_RATE * FRAME_MS) / 1000).coerceAtLeast(160)
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -208,24 +484,12 @@ class BargeInEngine(
         audioRecord = record
         monitorJob = scope.launch(Dispatchers.IO) {
             val rawBuf = ShortArray(frameSamples)
-            val filteredBuf = ShortArray(frameSamples)
             val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_FRAMES + 2)
-            val bandpass = SpeechBandpassFilter(SAMPLE_RATE.toFloat())
-            val vad = VoiceActivityDetector(
-                VadConfig(
-                    enabled = true,
-                    sampleRate = SAMPLE_RATE,
-                    frameMs = FRAME_MS,
-                    marginDb = config.marginDb,
-                    minEnergyDbfs = MIN_BARGE_ENERGY_DBFS,
-                    onsetMs = config.onsetMs,
-                    endSilenceMs = 500,
-                    maxUtteranceMs = 5000,
-                    zcrMin = 0.018f,
-                    zcrMax = 0.48f,
-                    maxNoiseFloorDbfs = if (aecActive) -32f else -28f,
-                    floorUpAlpha = 0.012f
-                )
+            val processor = BargeInFrameProcessor(
+                sampleRate = SAMPLE_RATE,
+                frameMs = FRAME_MS,
+                aecActive = aecActive,
+                initialConfig = config
             )
 
             var grammarRecognizer: Recognizer? = null
@@ -237,35 +501,45 @@ class BargeInEngine(
             val grammarActive = grammarRecognizer != null
             val allowedSet = phrases.toSet()
 
-            var duckedSinceMs = 0L
-            var sustainedSpeechSinceDuckMs = 0L
-            var duckSilenceStreak = 0
             var consecutiveReadErrors = 0
+            var allZeroFrames = 0
+            var warnedSilence = false
             var interrupts = _telemetry.value.interruptCount
             var lastEnergyEmitMs = 0L
 
             try {
                 record.startRecording()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    _telemetry.value = _telemetry.value.copy(
+                        state = BargeInState.STANDBY,
+                        error = "Mic busy — barge-in could not start recording."
+                    )
+                    return@launch
+                }
                 setDucked(false, config.duckVolume)
-                _telemetry.value = BargeInTelemetry(
-                    state = BargeInState.ARMED,
-                    aecAvailable = AcousticEchoCanceler.isAvailable(),
-                    aecActive = aecActive,
-                    nsActive = nsActive,
-                    voskGrammarActive = grammarActive,
-                    ducked = false,
-                    interruptCount = interrupts,
-                    lastMatchedKeyword = _telemetry.value.lastMatchedKeyword
-                )
+                if (sessionSeq.get() == mySessionId) {
+                    _telemetry.value = BargeInTelemetry(
+                        state = BargeInState.ARMED,
+                        aecAvailable = AcousticEchoCanceler.isAvailable(),
+                        aecActive = aecActive,
+                        nsActive = nsActive,
+                        voskGrammarActive = grammarActive,
+                        ducked = false,
+                        interruptCount = interrupts,
+                        lastMatchedKeyword = _telemetry.value.lastMatchedKeyword
+                    )
+                }
 
-                while (isActive && currentConfig.enabled) {
+                while (isActive && currentConfig.enabled && sessionSeq.get() == mySessionId) {
                     val read = record.read(rawBuf, 0, rawBuf.size)
                     if (read < 0) {
                         consecutiveReadErrors++
                         if (consecutiveReadErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
-                            _telemetry.value = _telemetry.value.copy(
-                                error = "Barge-in mic read error ($read)"
-                            )
+                            if (sessionSeq.get() == mySessionId) {
+                                _telemetry.value = _telemetry.value.copy(
+                                    error = "Barge-in mic read error ($read)"
+                                )
+                            }
                             break
                         }
                         continue
@@ -273,136 +547,155 @@ class BargeInEngine(
                     if (read == 0) continue
                     consecutiveReadErrors = 0
 
-                    val cfg = currentConfig
-                    vad.config = vad.config.copy(
-                        marginDb = cfg.marginDb,
-                        onsetMs = cfg.onsetMs
-                    )
-
-                    // Light speech-band conditioning (120 Hz - 3.8 kHz) strips rumble/hiss while keeping fundamentals.
-                    bandpass.filterInto(rawBuf, filteredBuf, read)
-                    val vadRes = vad.processFrame(filteredBuf, read)
-                    val frameBytes = shortsToLeBytes(rawBuf, read)
-                    val now = System.currentTimeMillis()
-
-                    if (!isDucked) {
-                        if (preRoll.size >= PRE_ROLL_FRAMES) preRoll.removeFirst()
-                        preRoll.addLast(frameBytes)
-
-                        if (vadRes.triggeredStart) {
-                            // Stage 1: smoothly duck TTS volume instead of abruptly cancelling.
-                            setDucked(true, cfg.duckVolume)
-                            duckedSinceMs = now
-                            sustainedSpeechSinceDuckMs = if (vadRes.isSpeechFrame) FRAME_MS.toLong() else 0L
-                            duckSilenceStreak = 0
-                            // Replay pre-roll audio into Vosk so the start of "stop"/"wait" isn't clipped.
-                            grammarRecognizer?.let { rec ->
-                                runCatching { rec.reset() }
-                                for (chunk in preRoll) {
-                                    rec.acceptWaveForm(chunk, chunk.size)
-                                }
-                            }
+                    var anyNonZero = false
+                    for (i in 0 until read) {
+                        if (rawBuf[i].toInt() != 0) {
+                            anyNonZero = true
+                            break
+                        }
+                    }
+                    if (!anyNonZero) {
+                        allZeroFrames++
+                        if (!warnedSilence && allZeroFrames >= MAX_ALL_ZERO_FRAMES && sessionSeq.get() == mySessionId) {
+                            warnedSilence = true
                             _telemetry.value = _telemetry.value.copy(
-                                state = BargeInState.DUCKED,
-                                ducked = true,
-                                energyDbfs = vadRes.energyDbfs,
-                                thresholdDbfs = vadRes.thresholdDbfs
+                                error = "Mic returning silence (another app or recognizer may hold mic)"
                             )
                         }
                     } else {
-                        // Once TTS is ducked, speaker echo drops significantly so allow a slightly relaxed confirm gate
-                        // plus a brief syllable-gap hangover so short words like "wait" or "hold on" reliably trigger.
-                        val confirmThreshold = (vadRes.thresholdDbfs - DUCK_CONFIRM_MARGIN_RELAX_DB)
-                            .coerceAtLeast(MIN_BARGE_ENERGY_DBFS)
-                        val isConfirmedVoiceFrame = vadRes.isSpeechFrame || vadRes.energyDbfs >= confirmThreshold
-                        if (isConfirmedVoiceFrame) {
-                            sustainedSpeechSinceDuckMs += FRAME_MS
-                            duckSilenceStreak = 0
-                        } else {
-                            duckSilenceStreak++
-                            if (duckSilenceStreak > DUCK_SILENCE_HANGOVER_FRAMES) {
-                                sustainedSpeechSinceDuckMs = (sustainedSpeechSinceDuckMs - FRAME_MS).coerceAtLeast(0L)
+                        allZeroFrames = 0
+                        if (warnedSilence && sessionSeq.get() == mySessionId) {
+                            warnedSilence = false
+                            _telemetry.value = _telemetry.value.copy(error = null)
+                        }
+                    }
+
+                    val cfg = currentConfig
+                    val frameBytes = shortsToLeBytes(rawBuf, read)
+                    val now = System.currentTimeMillis()
+                    val wasDucked = processor.isDucked
+
+                    if (!wasDucked) {
+                        if (preRoll.size >= PRE_ROLL_FRAMES) preRoll.removeFirst()
+                        preRoll.addLast(frameBytes)
+                    }
+
+                    val out = processor.processFrame(
+                        rawSamples = rawBuf,
+                        count = read,
+                        nowMs = now,
+                        config = cfg,
+                        grammarActive = grammarActive,
+                        grammarMatchProvider = grammarRecognizer?.let { rec ->
+                            {
+                                val accepted = rec.acceptWaveForm(frameBytes, frameBytes.size)
+                                val rawText = if (accepted) {
+                                    parseVoskField(rec.result, "text")
+                                } else {
+                                    parseVoskField(rec.partialResult, "partial")
+                                }
+                                findMatchedPhrase(rawText, allowedSet)
+                            }
+                        }
+                    )
+
+                    when (out.action) {
+                        BargeInAction.DUCK -> {
+                            setDucked(true, cfg.duckVolume)
+                            // Replay pre-roll audio into Vosk so the start of "stop"/"wait" isn't clipped.
+                            if (cfg.requireKeyword) {
+                                grammarRecognizer?.let { rec ->
+                                    runCatching { rec.reset() }
+                                    for (chunk in preRoll) {
+                                        rec.acceptWaveForm(chunk, chunk.size)
+                                    }
+                                }
+                            }
+                            if (sessionSeq.get() == mySessionId) {
+                                _telemetry.value = _telemetry.value.copy(
+                                    state = BargeInState.DUCKED,
+                                    ducked = true,
+                                    energyDbfs = out.energyDbfs,
+                                    thresholdDbfs = out.thresholdDbfs
+                                )
                             }
                         }
 
-                        var matched: String? = null
-                        if (grammarRecognizer != null) {
-                            val accepted = grammarRecognizer.acceptWaveForm(frameBytes, frameBytes.size)
-                            val rawText = if (accepted) {
-                                parseVoskField(grammarRecognizer.result, "text")
-                            } else {
-                                parseVoskField(grammarRecognizer.partialResult, "partial")
-                            }
-                            matched = findMatchedPhrase(rawText, allowedSet)
-                        } else if (!cfg.requireKeyword || cfg.allowVoiceCancelWithoutVosk) {
-                            if (sustainedSpeechSinceDuckMs >= FALLBACK_CONFIRM_MS) {
-                                matched = "voice"
-                            }
-                        }
-
-                        if (matched != null) {
-                            // Stage 2: confirmed barge-in!
+                        BargeInAction.INTERRUPT -> {
                             interrupts++
                             setDucked(false, cfg.duckVolume)
-                            _telemetry.value = _telemetry.value.copy(
-                                state = BargeInState.INTERRUPTED,
-                                ducked = false,
-                                lastMatchedKeyword = matched,
-                                interruptCount = interrupts,
-                                energyDbfs = vadRes.energyDbfs,
-                                thresholdDbfs = vadRes.thresholdDbfs
-                            )
-                            onInterruptConfirmed(matched)
+                            val kw = out.matchedKeyword ?: "voice"
+                            if (sessionSeq.get() == mySessionId) {
+                                _telemetry.value = _telemetry.value.copy(
+                                    state = BargeInState.INTERRUPTED,
+                                    ducked = false,
+                                    lastMatchedKeyword = kw,
+                                    interruptCount = interrupts,
+                                    energyDbfs = out.energyDbfs,
+                                    thresholdDbfs = out.thresholdDbfs
+                                )
+                            }
+                            onInterruptConfirmed(kw)
                             break
                         }
 
-                        // No confirmation within timeout -> smoothly restore TTS volume!
-                        if (now - duckedSinceMs >= cfg.confirmTimeoutMs) {
+                        BargeInAction.RESTORE -> {
                             setDucked(false, cfg.duckVolume)
                             preRoll.clear()
-                            vad.reset()
-                            _telemetry.value = _telemetry.value.copy(
-                                state = BargeInState.ARMED,
-                                ducked = false
-                            )
+                            if (sessionSeq.get() == mySessionId) {
+                                _telemetry.value = _telemetry.value.copy(
+                                    state = BargeInState.ARMED,
+                                    ducked = false,
+                                    energyDbfs = out.energyDbfs,
+                                    thresholdDbfs = out.thresholdDbfs
+                                )
+                            }
                         }
-                    }
 
-                    if (now - lastEnergyEmitMs >= 100L) {
-                        lastEnergyEmitMs = now
-                        _telemetry.value = _telemetry.value.copy(
-                            energyDbfs = vadRes.energyDbfs,
-                            thresholdDbfs = vadRes.thresholdDbfs
-                        )
+                        BargeInAction.NONE -> {
+                            if (now - lastEnergyEmitMs >= 100L && sessionSeq.get() == mySessionId) {
+                                lastEnergyEmitMs = now
+                                _telemetry.value = _telemetry.value.copy(
+                                    energyDbfs = out.energyDbfs,
+                                    thresholdDbfs = out.thresholdDbfs
+                                )
+                            }
+                        }
                     }
                 }
             } catch (t: Throwable) {
-                _telemetry.value = _telemetry.value.copy(
-                    state = if (currentConfig.enabled) BargeInState.STANDBY else BargeInState.OFF,
-                    ducked = false,
-                    error = t.localizedMessage ?: "Barge-in monitor stopped."
-                )
+                if (sessionSeq.get() == mySessionId) {
+                    _telemetry.value = _telemetry.value.copy(
+                        state = if (currentConfig.enabled) BargeInState.STANDBY else BargeInState.OFF,
+                        ducked = false,
+                        error = t.localizedMessage ?: "Barge-in monitor stopped."
+                    )
+                }
             } finally {
                 runCatching { grammarRecognizer?.close() }
-                setDucked(false, currentConfig.duckVolume)
                 releaseAudioObjects(record)
-                val nextState = when {
-                    !currentConfig.enabled -> BargeInState.OFF
-                    _telemetry.value.state == BargeInState.INTERRUPTED -> BargeInState.INTERRUPTED
-                    else -> BargeInState.STANDBY
+                // Never let a cancelled previous session overwrite a newer active session's state/ducking.
+                if (sessionSeq.get() == mySessionId) {
+                    setDucked(false, currentConfig.duckVolume)
+                    val nextState = when {
+                        !currentConfig.enabled -> BargeInState.OFF
+                        _telemetry.value.state == BargeInState.INTERRUPTED -> BargeInState.INTERRUPTED
+                        else -> BargeInState.STANDBY
+                    }
+                    _telemetry.value = _telemetry.value.copy(
+                        state = nextState,
+                        aecActive = false,
+                        nsActive = false,
+                        voskGrammarActive = false,
+                        ducked = false
+                    )
                 }
-                _telemetry.value = _telemetry.value.copy(
-                    state = nextState,
-                    aecActive = false,
-                    nsActive = false,
-                    voskGrammarActive = false,
-                    ducked = false
-                )
             }
         }
     }
 
     fun stop(keepStandby: Boolean = currentConfig.enabled) {
+        sessionSeq.incrementAndGet()
         monitorJob?.cancel()
         monitorJob = null
         setDucked(false, currentConfig.duckVolume)
@@ -428,8 +721,6 @@ class BargeInEngine(
         activeAec = null
         runCatching { activeNs?.release() }
         activeNs = null
-        runCatching { activeAgc?.release() }
-        activeAgc = null
         runCatching {
             record.stop()
             record.release()
@@ -462,35 +753,5 @@ class BargeInEngine(
         val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until count) bb.putShort(src[i])
         return bb.array()
-    }
-
-    /**
-     * Lightweight 1-pole speech-band filter (~120 Hz HPF + ~3.8 kHz LPF) to strip low desk
-     * thumps and high-frequency hiss while preserving male and female vocal fundamentals.
-     */
-    private class SpeechBandpassFilter(sampleRate: Float) {
-        private val hpRc = 1.0f / (2f * PI.toFloat() * 120f)
-        private val dt = 1.0f / sampleRate
-        private val hpAlpha = hpRc / (hpRc + dt)
-        private val lpRc = 1.0f / (2f * PI.toFloat() * 3800f)
-        private val lpAlpha = dt / (lpRc + dt)
-
-        private var prevIn = 0f
-        private var prevHp = 0f
-        private var prevLp = 0f
-
-        fun filterInto(input: ShortArray, output: ShortArray, count: Int) {
-            for (i in 0 until count) {
-                val x = input[i].toFloat()
-                val hp = hpAlpha * (prevHp + x - prevIn)
-                prevIn = x
-                prevHp = hp
-                val lp = prevLp + lpAlpha * (hp - prevLp)
-                prevLp = lp
-                output[i] = lp.roundToInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                    .toShort()
-            }
-        }
     }
 }

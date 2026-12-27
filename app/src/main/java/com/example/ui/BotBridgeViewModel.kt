@@ -77,8 +77,9 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val ttsEngine = RobotTtsEngine(application)
     private val onnxManager = OnnxModelManager(application)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val voskEngine = BridgeStateHolder.getVoskEngine(application)
 
-    private val sttEngine = SpeechRecognizerEngine(
+    private val sttEngine: SpeechRecognizerEngine = SpeechRecognizerEngine(
         context = application,
         onFinalTranscript = { transcript, elapsedMs ->
             if (_followUpActive.value && isExitFollowUpPhrase(transcript)) {
@@ -88,6 +89,18 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             }
         },
         onErrorCallback = { errorCode ->
+            if (!ttsEngine.isSpeaking.value && !_isBusy.value && BridgeStateHolder.displayFrame.value.listening) {
+                BridgeStateHolder.updateDisplayFrame(
+                    BridgeStateHolder.displayFrame.value.copy(
+                        listening = false,
+                        emotion = if (BridgeStateHolder.displayFrame.value.emotion == RobotEmotion.LISTENING) {
+                            RobotEmotion.IDLE
+                        } else {
+                            BridgeStateHolder.displayFrame.value.emotion
+                        }
+                    )
+                )
+            }
             if (_followUpActive.value && !userStoppedFollowUp && !_isBusy.value) {
                 val retryable = errorCode == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
                     errorCode == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
@@ -99,6 +112,18 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 ) {
                     stopFollowUpSession("Mic unavailable — follow-up paused")
                 }
+            } else if (vadMonitorWanted && !_isBusy.value && !ttsEngine.isSpeaking.value) {
+                val retryable = errorCode == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
+                    errorCode == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                if (retryable && hasMicPermission()) {
+                    mainHandler.postDelayed({
+                        if (vadMonitorWanted && !sttEngine.state.value.isListening &&
+                            !ttsEngine.isSpeaking.value && !_isBusy.value
+                        ) {
+                            vadMonitor.start(settings.value.vadConfig)
+                        }
+                    }, 350L)
+                }
             }
         }
     )
@@ -106,24 +131,58 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val vadMonitor: VadMicMonitor = VadMicMonitor(
         scope = viewModelScope,
         onSpeechTriggered = {
-            if (settings.value.vadConfig.autoTriggerAsr && !sttEngine.state.value.isListening && !_isBusy.value) {
+            if (settings.value.vadConfig.autoTriggerAsr &&
+                !sttEngine.state.value.isListening &&
+                !_isBusy.value &&
+                !ttsEngine.isSpeaking.value &&
+                voskEngine.state.value !is VoskModelState.Ready
+            ) {
+                // Without offline Vosk, hand the mic off to SpeechRecognizer cleanly after AudioRecord closes
                 mainHandler.post {
-                    // Release AudioRecord before starting SpeechRecognizer so the mic is free
                     vadMonitor.stop()
-                    ttsEngine.stopPlayback()
                     BridgeStateHolder.updateDisplayFromText(
-                        text = "VAD detected speech...",
+                        text = "Listening...",
                         emotion = RobotEmotion.LISTENING,
                         style = settings.value.displayStyle,
                         listening = true,
                         source = "VAD-ASR"
                     )
-                    sttEngine.startListening()
+                    mainHandler.postDelayed({
+                        if (vadMonitorWanted && !sttEngine.state.value.isListening &&
+                            !_isBusy.value && !ttsEngine.isSpeaking.value
+                        ) {
+                            sttEngine.startListening()
+                        }
+                    }, 180L)
                 }
             }
         },
         onSpeechEnded = {
-            // Optional end-of-speech telemetry hook
+            // Handled via onUtteranceCaptured when Vosk is ready
+        },
+        onUtteranceCaptured = { pcmBytes, sampleRate ->
+            if (settings.value.vadConfig.autoTriggerAsr &&
+                !_isBusy.value &&
+                !ttsEngine.isSpeaking.value &&
+                voskEngine.state.value is VoskModelState.Ready
+            ) {
+                viewModelScope.launch {
+                    val t0 = System.currentTimeMillis()
+                    val result = voskEngine.transcribePcmOrWav(pcmBytes, sampleRate)
+                    val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    val transcript = result.getOrNull()?.trim().orEmpty()
+                    if (transcript.isNotEmpty()) {
+                        handleUserInput(transcript, source = "VAD-VOSK", sttMs = elapsed)
+                    } else if (BridgeStateHolder.displayFrame.value.listening && !sttEngine.state.value.isListening) {
+                        BridgeStateHolder.updateDisplayFrame(
+                            BridgeStateHolder.displayFrame.value.copy(
+                                listening = false,
+                                emotion = RobotEmotion.IDLE
+                            )
+                        )
+                    }
+                }
+            }
         }
     )
 
@@ -146,7 +205,6 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     val displayFrame: StateFlow<EspDisplayFrame> = BridgeStateHolder.displayFrame
     val apiLogs: StateFlow<List<ApiLogEntry>> = BridgeStateHolder.apiLogs
 
-    private val voskEngine = BridgeStateHolder.getVoskEngine(application)
     val voskState: StateFlow<VoskModelState> = voskEngine.state
 
     private val bargeInEngine = BargeInEngine(
@@ -209,6 +267,8 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private var activePipelineJob: Job? = null
     private var followUpListenJob: Job? = null
     private var userStoppedFollowUp = false
+    @Volatile
+    private var vadMonitorWanted = false
     private var wasBleConnected = false
     private var didCheckAutoStart = false
 
@@ -274,14 +334,41 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 val effectiveBargeIn = effectiveBargeInConfig(gate.config, gate.followUp)
                 bargeInEngine.updateConfig(effectiveBargeIn)
                 val hasMic = hasMicPermission()
+                // Clear stuck OLED/status "Listening" indicator whenever STT is no longer listening
+                if (!gate.listening && !gate.speaking && !_isBusy.value) {
+                    val frame = BridgeStateHolder.displayFrame.value
+                    if (frame.listening) {
+                        BridgeStateHolder.updateDisplayFrame(
+                            frame.copy(
+                                listening = false,
+                                emotion = if (frame.emotion == RobotEmotion.LISTENING) RobotEmotion.IDLE else frame.emotion,
+                                rawText = if (frame.rawText.startsWith("Listening", ignoreCase = true) ||
+                                    frame.rawText.startsWith("VAD detected", ignoreCase = true)
+                                ) {
+                                    "Ready. Waiting for input."
+                                } else {
+                                    frame.rawText
+                                }
+                            )
+                        )
+                    }
+                }
                 if (gate.speaking && effectiveBargeIn.enabled && hasMic && !gate.listening) {
-                    // Release generic VAD monitor so AudioRecord has exclusive AEC capture
+                    // Release generic VAD monitor while speaking so BargeInEngine has exclusive AEC capture
                     if (vadMonitor.telemetry.value.isMonitoring) {
                         vadMonitor.stop()
                     }
                     bargeInEngine.startArming(effectiveBargeIn)
-                } else if (!gate.speaking || !effectiveBargeIn.enabled || gate.listening) {
-                    bargeInEngine.stop(keepStandby = effectiveBargeIn.enabled)
+                } else {
+                    if (!gate.speaking || !effectiveBargeIn.enabled || gate.listening) {
+                        bargeInEngine.stop(keepStandby = effectiveBargeIn.enabled)
+                    }
+                    // Automatically resume standalone VAD after model finishes speaking
+                    if (vadMonitorWanted && !gate.speaking && !gate.listening && hasMic &&
+                        !vadMonitor.telemetry.value.isMonitoring && !_isBusy.value
+                    ) {
+                        vadMonitor.start(settings.value.vadConfig)
+                    }
                 }
             }
         }
@@ -642,7 +729,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         followUpListenJob = null
         _followUpActive.value = false
         bargeInEngine.stop(keepStandby = settings.value.bargeInConfig.enabled)
-        mainHandler.post { sttEngine.stopListening() }
+        mainHandler.post { sttEngine.stopListening(forceCancel = true) }
         if (notice != null) _toastMessage.value = notice
     }
 
@@ -687,6 +774,10 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         return if (cfg.enabled) cfg else cfg.copy(enabled = followUp)
     }
 
+    private fun shouldUseCommAudio(current: BotSettings): Boolean {
+        return (current.bargeInConfig.enabled || _followUpActive.value) && current.bargeInConfig.useAecAndNs
+    }
+
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(
             getApplication(),
@@ -711,14 +802,29 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleVadMonitor() {
-        if (vadMonitor.telemetry.value.isMonitoring) {
+        if (vadMonitorWanted || vadMonitor.telemetry.value.isMonitoring) {
+            vadMonitorWanted = false
             vadMonitor.stop()
             _toastMessage.value = "VAD monitor stopped"
         } else {
-            mainHandler.post { sttEngine.stopListening() }
-            ttsEngine.stopPlayback()
-            vadMonitor.start(settings.value.vadConfig)
-            _toastMessage.value = "VAD monitor active (16 kHz)"
+            if (!hasMicPermission()) {
+                _toastMessage.value = "Grant microphone permission to start VAD"
+                return
+            }
+            vadMonitorWanted = true
+            mainHandler.post { sttEngine.stopListening(forceCancel = true) }
+            val bargeInActive = effectiveBargeInConfig(settings.value.bargeInConfig, _followUpActive.value).enabled
+            if (ttsEngine.isSpeaking.value && bargeInActive) {
+                // Keep TTS playing and let BargeInEngine hold the AEC mic; VAD will auto-resume after reply
+                _toastMessage.value = "VAD armed — barge-in monitoring while speaking"
+            } else {
+                vadMonitor.start(settings.value.vadConfig)
+                _toastMessage.value = if (settings.value.vadConfig.autoTriggerAsr) {
+                    "VAD + Auto-ASR active (16 kHz)"
+                } else {
+                    "VAD monitor active (enable Auto-ASR in Voice Lab to transcribe)"
+                }
+            }
         }
     }
 
@@ -728,7 +834,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun updateBargeInConfig(config: BargeInConfig) {
-        bargeInEngine.updateConfig(config)
+        bargeInEngine.updateConfig(effectiveBargeInConfig(config, _followUpActive.value))
         viewModelScope.launch { settingsStore.updateBargeInConfig(config) }
     }
 
@@ -755,7 +861,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
 
         followUpListenJob?.cancel()
         if (sttEngine.state.value.isListening) {
-            mainHandler.post { sttEngine.stopListening() }
+            mainHandler.post { sttEngine.stopListening(forceCancel = true) }
         }
         activePipelineJob?.cancel()
         activePipelineJob = viewModelScope.launch {
@@ -806,7 +912,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             val totalTtsMs = AtomicLong(0L)
             val totalDspMs = AtomicLong(0L)
             val ttfaMs = AtomicLong(0L)
-            val useCommAudio = (currentSettings.bargeInConfig.enabled || _followUpActive.value) && currentSettings.bargeInConfig.useAecAndNs
+            val useCommAudio = shouldUseCommAudio(currentSettings)
             val playbackSession = if (currentSettings.autoSpeak) {
                 ttsEngine.openStreamingPlayback(useVoiceCommunication = useCommAudio)
             } else null
@@ -1022,7 +1128,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                     waveform = clip.waveformBars,
                     source = "REPLAY"
                 )
-                ttsEngine.playProcessedAudio(clip)
+                ttsEngine.playProcessedAudio(clip, useVoiceCommunication = shouldUseCommAudio(settings.value))
                 BridgeStateHolder.updateDisplayFrame(
                     BridgeStateHolder.displayFrame.value.copy(speaking = false)
                 )
@@ -1037,7 +1143,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                     waveform = synth.audio.waveformBars,
                     source = "REPLAY"
                 )
-                ttsEngine.playProcessedAudio(synth.audio)
+                ttsEngine.playProcessedAudio(synth.audio, useVoiceCommunication = shouldUseCommAudio(settings.value))
                 BridgeStateHolder.updateDisplayFrame(
                     BridgeStateHolder.displayFrame.value.copy(speaking = false)
                 )
@@ -1058,7 +1164,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 waveform = synth.audio.waveformBars,
                 source = "TEST"
             )
-            ttsEngine.playProcessedAudio(synth.audio)
+            ttsEngine.playProcessedAudio(synth.audio, useVoiceCommunication = shouldUseCommAudio(currentSettings))
             BridgeStateHolder.updateDisplayFrame(
                 BridgeStateHolder.displayFrame.value.copy(speaking = false)
             )
@@ -1076,7 +1182,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 waveform = chirp.waveformBars,
                 source = "CHIRP"
             )
-            ttsEngine.playProcessedAudio(chirp)
+            ttsEngine.playProcessedAudio(chirp, useVoiceCommunication = shouldUseCommAudio(settings.value))
             BridgeStateHolder.updateDisplayFrame(
                 BridgeStateHolder.displayFrame.value.copy(speaking = false)
             )
@@ -1325,6 +1431,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         followUpListenJob?.cancel()
+        vadMonitorWanted = false
         BridgeStateHolder.registerTimerSpeechCallback(null)
         bargeInEngine.stop(keepStandby = false)
         vadMonitor.stop()

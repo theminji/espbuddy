@@ -93,8 +93,12 @@ class SpeechRecognizerEngine(
         }
     }
 
-    fun stopListening() {
-        runCatching { recognizer?.stopListening() }
+    fun stopListening(forceCancel: Boolean = false) {
+        if (forceCancel) {
+            runCatching { recognizer?.cancel() }
+        } else {
+            runCatching { recognizer?.stopListening() }
+        }
         _state.value = _state.value.copy(isListening = false, rmsLevel = 0f)
     }
 

@@ -621,6 +621,7 @@ fun ConsoleScreen(
                     telemetry = vadTelemetry,
                     bargeIn = bargeInTelemetry,
                     followUpActive = followUpActive,
+                    autoTriggerAsr = settings.vadConfig.autoTriggerAsr,
                     onToggleFollowUp = {
                         val granted = ContextCompat.checkSelfPermission(
                             context,
@@ -1287,18 +1288,27 @@ private fun ExpressiveVadCard(
     telemetry: VadTelemetry,
     bargeIn: BargeInTelemetry = BargeInTelemetry(),
     followUpActive: Boolean = false,
+    autoTriggerAsr: Boolean = false,
     onToggleFollowUp: () -> Unit = {},
     onToggle: () -> Unit
 ) {
     val semantic = BotBridgeThemeTokens.semantic
-    val stateColor = when (telemetry.state) {
-        VadState.SPEECH, VadState.ONSET -> semantic.green
-        VadState.TRAILING_SILENCE -> semantic.amber
-        VadState.END_OF_SPEECH -> semantic.blue
-        VadState.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
+    val bargeInLive = !telemetry.isMonitoring &&
+        (bargeIn.state == BargeInState.ARMED || bargeIn.state == BargeInState.DUCKED)
+    val activeEnergy = if (bargeInLive) bargeIn.energyDbfs else telemetry.energyDbfs
+    val activeThreshold = if (bargeInLive) bargeIn.thresholdDbfs else telemetry.thresholdDbfs
+    val showingLive = telemetry.isMonitoring || bargeInLive
+
+    val stateColor = when {
+        bargeInLive && bargeIn.state == BargeInState.DUCKED -> semantic.amber
+        bargeInLive && bargeIn.state == BargeInState.ARMED -> semantic.green
+        telemetry.state == VadState.SPEECH || telemetry.state == VadState.ONSET -> semantic.green
+        telemetry.state == VadState.TRAILING_SILENCE -> semantic.amber
+        telemetry.state == VadState.END_OF_SPEECH -> semantic.blue
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val levelFrac = ((telemetry.energyDbfs + 72f) / 72f).coerceIn(0f, 1f)
-    val threshFrac = ((telemetry.thresholdDbfs + 72f) / 72f).coerceIn(0f, 1f)
+    val levelFrac = ((activeEnergy + 72f) / 72f).coerceIn(0f, 1f)
+    val threshFrac = ((activeThreshold + 72f) / 72f).coerceIn(0f, 1f)
 
     ExpressiveSectionCard(
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -1312,32 +1322,41 @@ private fun ExpressiveVadCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 ScallopIconBadge(
                     icon = Icons.Rounded.GraphicEq,
-                    containerColor = if (telemetry.isMonitoring) stateColor.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHighest,
-                    iconColor = if (telemetry.isMonitoring) stateColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    containerColor = if (showingLive) stateColor.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    iconColor = if (showingLive) stateColor else MaterialTheme.colorScheme.onSurfaceVariant,
                     size = 38.dp,
                     iconSize = 19.dp,
                     lobes = 8,
-                    spinning = telemetry.isMonitoring && (telemetry.state == VadState.SPEECH || telemetry.state == VadState.ONSET)
+                    spinning = (telemetry.isMonitoring && (telemetry.state == VadState.SPEECH || telemetry.state == VadState.ONSET)) ||
+                        (bargeInLive && bargeIn.state == BargeInState.DUCKED)
                 )
                 Column {
                     Text(
-                        text = if (telemetry.isMonitoring) "VAD • ${telemetry.state.name}" else "Voice Activity",
+                        text = when {
+                            telemetry.isMonitoring -> "VAD • ${telemetry.state.name}"
+                            bargeInLive -> "Barge-In • ${bargeIn.state.label}"
+                            else -> "Voice Activity"
+                        },
                         style = MaterialTheme.typography.titleSmall,
-                        color = if (telemetry.isMonitoring) stateColor else MaterialTheme.colorScheme.onSurface
+                        color = if (showingLive) stateColor else MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = telemetry.error ?: if (telemetry.isMonitoring) {
-                            "${telemetry.energyDbfs.toInt()} dBFS  •  thr ${telemetry.thresholdDbfs.toInt()}  •  utt ${telemetry.completedUtterances}"
-                        } else {
-                            "Idle • on-phone VAD + ASR"
+                        text = telemetry.error ?: when {
+                            telemetry.isMonitoring -> "${telemetry.energyDbfs.toInt()} dBFS  •  thr ${telemetry.thresholdDbfs.toInt()}  •  utt ${telemetry.completedUtterances}"
+                            bargeInLive -> "${bargeIn.energyDbfs.toInt()} dBFS  •  thr ${bargeIn.thresholdDbfs.toInt()}  •  AEC live"
+                            autoTriggerAsr -> "Idle • Auto-ASR ready"
+                            else -> "Idle • monitor only (Auto-ASR off)"
                         },
                         fontFamily = JetBrainsMonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (telemetry.error != null) semantic.danger else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (telemetry.error != null) semantic.danger else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1380,7 +1399,7 @@ private fun ExpressiveVadCard(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(if (telemetry.isMonitoring) levelFrac else 0.04f)
+                    .fillMaxWidth(if (showingLive) levelFrac else 0.04f)
                     .height(10.dp)
                     .clip(PillShape)
                     .background(stateColor)

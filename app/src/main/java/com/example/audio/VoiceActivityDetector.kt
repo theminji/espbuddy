@@ -22,7 +22,8 @@ data class VadConfig(
     val zcrMax: Float = 0.48f,         // filters pure white-noise hiss
     val autoTriggerAsr: Boolean = false,
     val maxNoiseFloorDbfs: Float = -20f,
-    val floorUpAlpha: Float = 0.025f
+    val floorUpAlpha: Float = 0.025f,
+    val onsetHangoverMs: Int = 0
 )
 
 enum class VadState {
@@ -78,6 +79,7 @@ class VoiceActivityDetector(
     private var state: VadState = VadState.IDLE
     private var noiseFloorDbfs: Float = -54f
     private var onsetAccumMs: Long = 0L
+    private var onsetSilenceMs: Long = 0L
     private var speechAccumMs: Long = 0L
     private var silenceAccumMs: Long = 0L
 
@@ -85,6 +87,17 @@ class VoiceActivityDetector(
         state = VadState.IDLE
         noiseFloorDbfs = -54f
         onsetAccumMs = 0L
+        onsetSilenceMs = 0L
+        speechAccumMs = 0L
+        silenceAccumMs = 0L
+    }
+
+    fun seedNoiseFloor(dbfs: Float) {
+        val cfg = config
+        noiseFloorDbfs = dbfs.coerceIn(-75f, cfg.maxNoiseFloorDbfs.coerceIn(-50f, -15f))
+        state = VadState.IDLE
+        onsetAccumMs = 0L
+        onsetSilenceMs = 0L
         speechAccumMs = 0L
         silenceAccumMs = 0L
     }
@@ -111,8 +124,8 @@ class VoiceActivityDetector(
         val energyDbfs = (20.0 * log10(rms)).toFloat().coerceIn(-96f, 0f)
         val zcr = zeroCrossings.toFloat() / n.toFloat()
 
-        // Slowly adapt noise floor when not firmly inside speech
-        if (state == VadState.IDLE || state == VadState.ONSET) {
+        // Slowly adapt noise floor only while firmly idle (never climb on user's own onset frames)
+        if (state == VadState.IDLE) {
             val alpha = if (energyDbfs < noiseFloorDbfs) 0.18f else cfg.floorUpAlpha.coerceIn(0.002f, 0.1f)
             noiseFloorDbfs = (noiseFloorDbfs * (1f - alpha) + energyDbfs * alpha)
                 .coerceIn(-75f, cfg.maxNoiseFloorDbfs.coerceIn(-50f, -15f))
@@ -132,6 +145,7 @@ class VoiceActivityDetector(
                 if (isSpeechFrame) {
                     state = VadState.ONSET
                     onsetAccumMs = frameMs
+                    onsetSilenceMs = 0L
                     speechAccumMs = frameMs
                     silenceAccumMs = 0L
                     if (onsetAccumMs >= cfg.onsetMs) {
@@ -141,6 +155,7 @@ class VoiceActivityDetector(
                 } else {
                     state = VadState.IDLE
                     onsetAccumMs = 0L
+                    onsetSilenceMs = 0L
                     speechAccumMs = 0L
                     silenceAccumMs = 0L
                 }
@@ -149,15 +164,23 @@ class VoiceActivityDetector(
             VadState.ONSET -> {
                 if (isSpeechFrame) {
                     onsetAccumMs += frameMs
+                    onsetSilenceMs = 0L
                     speechAccumMs += frameMs
                     if (onsetAccumMs >= cfg.onsetMs) {
                         state = VadState.SPEECH
                         triggeredStart = true
                     }
                 } else {
-                    state = VadState.IDLE
-                    onsetAccumMs = 0L
-                    speechAccumMs = 0L
+                    onsetSilenceMs += frameMs
+                    if (cfg.onsetHangoverMs > 0 && onsetSilenceMs <= cfg.onsetHangoverMs) {
+                        // Tolerate brief consonant/stop closures inside a word like "s-[gap]-top"
+                        speechAccumMs += frameMs
+                    } else {
+                        state = VadState.IDLE
+                        onsetAccumMs = 0L
+                        onsetSilenceMs = 0L
+                        speechAccumMs = 0L
+                    }
                 }
             }
 
