@@ -25,7 +25,8 @@ data class SttUiState(
  */
 class SpeechRecognizerEngine(
     private val context: Context,
-    private val onFinalTranscript: (String, Long) -> Unit
+    private val onFinalTranscript: (String, Long) -> Unit,
+    private val onErrorCallback: (Int) -> Unit = {}
 ) {
 
     private var recognizer: SpeechRecognizer? = null
@@ -134,6 +135,7 @@ class SpeechRecognizerEngine(
                 else -> "Speech error code $error."
             }
             _state.value = _state.value.copy(isListening = false, rmsLevel = 0f, lastError = message)
+            onErrorCallback(error)
         }
 
         override fun onResults(results: Bundle?) {

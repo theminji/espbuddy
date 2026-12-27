@@ -94,6 +94,7 @@ object BleControlCmd {
     const val END_PCM: Byte = 0x02
     const val CANCEL_PCM: Byte = 0x03
     const val STOP_AUDIO: Byte = 0x04
+    const val LISTEN_FOLLOWUP: Byte = 0x05
 }
 
 /**

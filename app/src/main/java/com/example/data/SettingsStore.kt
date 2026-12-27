@@ -65,6 +65,7 @@ class SettingsStore(private val context: Context) {
         val BARGE_IN_WAKE_PHRASE = stringPreferencesKey("barge_in_wake_phrase")
         val BARGE_IN_ALLOW_NO_VOSK = booleanPreferencesKey("barge_in_allow_no_vosk")
         val BARGE_IN_AUTO_RESUME = booleanPreferencesKey("barge_in_auto_resume")
+        val AUTO_FOLLOW_UP = booleanPreferencesKey("auto_follow_up")
     }
 
     val settingsFlow: Flow<BotSettings> = context.botBridgeDataStore.data.map { prefs ->
@@ -128,7 +129,8 @@ class SettingsStore(private val context: Context) {
                 wakePhrase = prefs[Keys.BARGE_IN_WAKE_PHRASE].orEmpty(),
                 allowVoiceCancelWithoutVosk = prefs[Keys.BARGE_IN_ALLOW_NO_VOSK] ?: false,
                 autoResumeListeningAfterInterrupt = prefs[Keys.BARGE_IN_AUTO_RESUME] ?: true
-            )
+            ),
+            autoFollowUp = prefs[Keys.AUTO_FOLLOW_UP] ?: true
         )
     }
 
@@ -294,5 +296,9 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.BARGE_IN_ALLOW_NO_VOSK] = config.allowVoiceCancelWithoutVosk
             prefs[Keys.BARGE_IN_AUTO_RESUME] = config.autoResumeListeningAfterInterrupt
         }
+    }
+
+    suspend fun updateAutoFollowUp(enabled: Boolean) {
+        context.botBridgeDataStore.edit { it[Keys.AUTO_FOLLOW_UP] = enabled }
     }
 }

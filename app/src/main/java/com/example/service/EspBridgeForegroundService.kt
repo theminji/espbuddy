@@ -423,6 +423,16 @@ class EspBridgeForegroundService : Service() {
             }
 
             ble.sendResponseText(oledAscii)
+            if (settings.autoFollowUp && ble.uiState.value.isConnected) {
+                ble.sendListenFollowUpCommand()
+                BridgeStateHolder.updateDisplayFromText(
+                    text = "Listening for follow-up...",
+                    emotion = RobotEmotion.LISTENING,
+                    style = settings.displayStyle,
+                    listening = true,
+                    source = "BLE"
+                )
+            }
             ble.setProcessingPrompt(false)
         }
     }

@@ -743,6 +743,22 @@ class BleGattManager(
         return ok
     }
 
+    suspend fun sendListenFollowUpCommand(): Boolean {
+        if (!_uiState.value.isConnected) return false
+        val frame = BleBinaryFrame(
+            kind = BlePacketKind.CONTROL,
+            seq = 0,
+            payload = byteArrayOf(BleControlCmd.LISTEN_FOLLOWUP)
+        ).encode()
+        val ok = sendBinaryFrame(frame, BleProtocol.MAX_CHUNK_BYTES) > 0
+        addLog(
+            if (ok) BleLogDirection.TX else BleLogDirection.ERR,
+            if (ok) "Sent LISTEN_FOLLOWUP (auto-listen)" else "Failed to send LISTEN_FOLLOWUP",
+            frame.size
+        )
+        return ok
+    }
+
     fun recordLastAsr(text: String) {
         _uiState.update { it.copy(lastAsrText = text) }
         addLog(BleLogDirection.RX, "Offline ASR: \"$text\"")

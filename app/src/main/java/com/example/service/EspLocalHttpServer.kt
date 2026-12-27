@@ -432,6 +432,8 @@ class EspLocalHttpServer(
             put("llm_ms", llmMs)
             put("tts_ms", synth.ttsMs)
             put("dsp_ms", synth.dspMs)
+            put("listen_followup", settings.autoFollowUp)
+            put("followup_enabled", settings.autoFollowUp)
             if (req.include_audio_base64) {
                 put("audio_base64", Base64.encodeToString(synth.audio.wavBytes, Base64.NO_WRAP))
             }
@@ -634,6 +636,8 @@ class EspLocalHttpServer(
                     put("chunks", mergedChunks.size)
                     put("ttfa_ms", ttfaMs)
                     put("total_ms", (System.currentTimeMillis() - startedAt).coerceAtLeast(1L))
+                    put("listen_followup", settings.autoFollowUp)
+                    put("followup_enabled", settings.autoFollowUp)
                 })
                 recordLog(
                     "POST",

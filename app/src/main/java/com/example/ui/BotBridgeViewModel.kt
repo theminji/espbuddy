@@ -75,9 +75,30 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val onnxManager = OnnxModelManager(application)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val sttEngine = SpeechRecognizerEngine(application) { transcript, elapsedMs ->
-        handleUserInput(transcript, source = "MIC", sttMs = elapsedMs)
-    }
+    private val sttEngine = SpeechRecognizerEngine(
+        context = application,
+        onFinalTranscript = { transcript, elapsedMs ->
+            if (_followUpActive.value && isExitFollowUpPhrase(transcript)) {
+                stopFollowUpSession("Ended hands-free follow-up")
+            } else {
+                handleUserInput(transcript, source = "MIC", sttMs = elapsedMs)
+            }
+        },
+        onErrorCallback = { errorCode ->
+            if (_followUpActive.value && !userStoppedFollowUp && !_isBusy.value) {
+                val retryable = errorCode == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
+                    errorCode == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                if (retryable) {
+                    scheduleFollowUpListen(delayMs = 550L)
+                } else if (
+                    errorCode == android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                    errorCode == android.speech.SpeechRecognizer.ERROR_AUDIO
+                ) {
+                    stopFollowUpSession("Mic unavailable — follow-up paused")
+                }
+            }
+        }
+    )
 
     private val vadMonitor: VadMicMonitor = VadMicMonitor(
         scope = viewModelScope,
@@ -179,7 +200,13 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _lastLoopbackResponse = MutableStateFlow<String?>(null)
     val lastLoopbackResponse: StateFlow<String?> = _lastLoopbackResponse.asStateFlow()
 
+    private val _followUpActive = MutableStateFlow(false)
+    val followUpActive: StateFlow<Boolean> = _followUpActive.asStateFlow()
+
     private var activePipelineJob: Job? = null
+    private var followUpListenJob: Job? = null
+    private var userStoppedFollowUp = false
+    private var wasBleConnected = false
     private var didCheckAutoStart = false
 
     init {
@@ -229,19 +256,30 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             ttsEngine.isSpeaking.collect { speaking ->
                 val cfg = settings.value.bargeInConfig
+                val effectiveBargeIn = if (cfg.enabled) cfg else cfg.copy(enabled = _followUpActive.value)
                 val hasMic = ContextCompat.checkSelfPermission(
                     getApplication(),
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
-                if (speaking && cfg.enabled && hasMic && !sttEngine.state.value.isListening) {
+                if (speaking && effectiveBargeIn.enabled && hasMic && !sttEngine.state.value.isListening) {
                     // Release generic VAD monitor so AudioRecord has exclusive AEC capture
                     if (vadMonitor.telemetry.value.isMonitoring) {
                         vadMonitor.stop()
                     }
-                    bargeInEngine.startArming(cfg)
+                    bargeInEngine.startArming(effectiveBargeIn)
                 } else if (!speaking) {
-                    bargeInEngine.stop(keepStandby = cfg.enabled)
+                    bargeInEngine.stop(keepStandby = effectiveBargeIn.enabled)
                 }
+            }
+        }
+        viewModelScope.launch {
+            BridgeStateHolder.bleState.collect { ble ->
+                val connected = ble.isConnected
+                if (wasBleConnected && !connected && _followUpActive.value) {
+                    // ESP32 powered off or disconnected — stop follow-up loop cleanly
+                    stopFollowUpSession("ESP32 disconnected — follow-up paused")
+                }
+                wasBleConnected = connected
             }
         }
         viewModelScope.launch {
@@ -322,9 +360,9 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun createNewThread(title: String? = null) {
+        stopFollowUpSession()
         activePipelineJob?.cancel()
         activePipelineJob = null
-        mainHandler.post { sttEngine.stopListening() }
         ttsEngine.stopPlayback()
         _isBusy.value = false
         _activeToolLabel.value = null
@@ -333,6 +371,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun switchThread(threadId: String) {
+        stopFollowUpSession()
         activePipelineJob?.cancel()
         activePipelineJob = null
         _isBusy.value = false
@@ -402,9 +441,9 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startNewChat() {
+        stopFollowUpSession()
         activePipelineJob?.cancel()
         activePipelineJob = null
-        mainHandler.post { sttEngine.stopListening() }
         ttsEngine.stopPlayback()
         _isBusy.value = false
         _activeToolLabel.value = null
@@ -434,11 +473,15 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun toggleListening() {
         mainHandler.post {
-            if (sttEngine.state.value.isListening) {
-                sttEngine.stopListening()
+            if (sttEngine.state.value.isListening || _followUpActive.value) {
+                stopFollowUpSession()
             } else {
                 vadMonitor.stop()
                 ttsEngine.stopPlayback()
+                if (settings.value.autoFollowUp) {
+                    userStoppedFollowUp = false
+                    _followUpActive.value = true
+                }
                 BridgeStateHolder.updateDisplayFromText(
                     text = "Listening...",
                     emotion = RobotEmotion.LISTENING,
@@ -449,6 +492,107 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 sttEngine.startListening()
             }
         }
+    }
+
+    fun toggleFollowUpSession() {
+        if (_followUpActive.value) {
+            stopFollowUpSession("Follow-up stopped")
+        } else {
+            val hasMic = ContextCompat.checkSelfPermission(
+                getApplication(),
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                _toastMessage.value = "Grant microphone permission to start follow-up mode"
+                return
+            }
+            userStoppedFollowUp = false
+            _followUpActive.value = true
+            _toastMessage.value = "Hands-free follow-up active (say \"stop listening\" to exit)"
+            if (!_isBusy.value && !ttsEngine.isSpeaking.value) {
+                vadMonitor.stop()
+                mainHandler.post {
+                    BridgeStateHolder.updateDisplayFromText(
+                        text = "Listening...",
+                        emotion = RobotEmotion.LISTENING,
+                        style = settings.value.displayStyle,
+                        listening = true,
+                        source = "FOLLOW-UP"
+                    )
+                    sttEngine.startListening()
+                }
+            }
+        }
+    }
+
+    fun stopFollowUpSession(notice: String? = null) {
+        userStoppedFollowUp = true
+        followUpListenJob?.cancel()
+        followUpListenJob = null
+        _followUpActive.value = false
+        bargeInEngine.stop(keepStandby = settings.value.bargeInConfig.enabled)
+        mainHandler.post { sttEngine.stopListening() }
+        if (notice != null) _toastMessage.value = notice
+    }
+
+    fun updateAutoFollowUp(enabled: Boolean) {
+        if (!enabled && _followUpActive.value) {
+            stopFollowUpSession()
+        }
+        viewModelScope.launch { settingsStore.updateAutoFollowUp(enabled) }
+    }
+
+    private fun scheduleFollowUpListen(delayMs: Long = 260L) {
+        followUpListenJob?.cancel()
+        followUpListenJob = viewModelScope.launch {
+            delay(delayMs)
+            if (!_followUpActive.value || userStoppedFollowUp || _isBusy.value || ttsEngine.isSpeaking.value) {
+                return@launch
+            }
+            val hasMic = ContextCompat.checkSelfPermission(
+                getApplication(),
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMic) {
+                stopFollowUpSession("Mic permission required")
+                return@launch
+            }
+            mainHandler.post {
+                if (_followUpActive.value && !userStoppedFollowUp && !sttEngine.state.value.isListening) {
+                    BridgeStateHolder.updateDisplayFromText(
+                        text = "Listening for follow-up...",
+                        emotion = RobotEmotion.LISTENING,
+                        style = settings.value.displayStyle,
+                        listening = true,
+                        source = "FOLLOW-UP"
+                    )
+                    sttEngine.startListening()
+                }
+            }
+        }
+    }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            getApplication(),
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun isExitFollowUpPhrase(text: String): Boolean {
+        val clean = text.trim().lowercase().replace(Regex("[^a-z0-9\\s]"), "")
+        return clean in setOf(
+            "stop listening",
+            "exit",
+            "goodbye",
+            "bye",
+            "bye bye",
+            "thats all",
+            "that is all",
+            "never mind",
+            "cancel",
+            "stop chat",
+            "end conversation"
+        )
     }
 
     fun toggleVadMonitor() {
@@ -474,6 +618,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopSpeaking() {
+        followUpListenJob?.cancel()
         bargeInEngine.stop(keepStandby = settings.value.bargeInConfig.enabled)
         activePipelineJob?.cancel()
         activePipelineJob = null
@@ -493,12 +638,19 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         val text = rawText.trim()
         if (text.isEmpty() || _isBusy.value) return
 
+        followUpListenJob?.cancel()
         activePipelineJob?.cancel()
         activePipelineJob = viewModelScope.launch {
             _isBusy.value = true
             _activeToolLabel.value = null
             val turnStartedAt = System.currentTimeMillis()
             val currentSettings = settings.value
+            if (currentSettings.autoFollowUp && (source == "UI" || source == "MIC") && hasMicPermission()) {
+                userStoppedFollowUp = false
+                if (!_followUpActive.value) {
+                    _followUpActive.value = true
+                }
+            }
             val userTurn = ChatTurn(
                 id = UUID.randomUUID().toString().take(8),
                 role = ChatTurn.Role.USER,
@@ -536,7 +688,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             val totalTtsMs = AtomicLong(0L)
             val totalDspMs = AtomicLong(0L)
             val ttfaMs = AtomicLong(0L)
-            val useCommAudio = currentSettings.bargeInConfig.enabled && currentSettings.bargeInConfig.useAecAndNs
+            val useCommAudio = (currentSettings.bargeInConfig.enabled || _followUpActive.value) && currentSettings.bargeInConfig.useAecAndNs
             val playbackSession = if (currentSettings.autoSpeak) {
                 ttsEngine.openStreamingPlayback(useVoiceCommunication = useCommAudio)
             } else null
@@ -730,6 +882,11 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
 
             _isBusy.value = false
             activePipelineJob = null
+
+            // Continue hands-free follow-up loop after normal reply finishes
+            if (currentSettings.autoFollowUp && _followUpActive.value && !userStoppedFollowUp && hasMicPermission()) {
+                scheduleFollowUpListen(delayMs = 260L)
+            }
         }
     }
 
@@ -1049,6 +1206,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        followUpListenJob?.cancel()
         BridgeStateHolder.registerTimerSpeechCallback(null)
         bargeInEngine.stop(keepStandby = false)
         vadMonitor.stop()

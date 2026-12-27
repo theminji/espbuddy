@@ -143,6 +143,7 @@ fun VoiceLabScreen(
     onUpdateVadConfig: (VadConfig) -> Unit,
     bargeInTelemetry: BargeInTelemetry = BargeInTelemetry(),
     onUpdateBargeInConfig: (BargeInConfig) -> Unit = {},
+    onUpdateAutoFollowUp: (Boolean) -> Unit = {},
     onTestVoice: () -> Unit,
     onPlayChirp: () -> Unit,
     onImportOnnx: (Uri) -> Unit,
@@ -713,6 +714,30 @@ fun VoiceLabScreen(
                                 checkedThumbColor = MaterialTheme.colorScheme.onPrimary
                             ),
                             modifier = Modifier.testTag("barge_in_enabled_toggle")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto follow-up listening", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Reopens mic after every reply until stopped or ESP powers off",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.autoFollowUp,
+                            onCheckedChange = onUpdateAutoFollowUp,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier.testTag("auto_followup_toggle")
                         )
                     }
 

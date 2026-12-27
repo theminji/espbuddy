@@ -142,6 +142,8 @@ fun ConsoleScreen(
     onNotice: (String) -> Unit = {},
     onSendMessage: (String) -> Unit,
     onToggleMic: () -> Unit,
+    followUpActive: Boolean = false,
+    onToggleFollowUp: () -> Unit = {},
     onToggleVad: () -> Unit,
     onStopSpeaking: () -> Unit,
     onReplayAudio: (String, String, RobotEmotion) -> Unit,
@@ -181,7 +183,11 @@ fun ConsoleScreen(
     ) { granted ->
         if (granted) {
             micPermissionMessage = null
-            if (pendingPermissionAction == "vad") onToggleVad() else onToggleMic()
+            when (pendingPermissionAction) {
+                "vad" -> onToggleVad()
+                "followup" -> onToggleFollowUp()
+                else -> onToggleMic()
+            }
         } else {
             micPermissionMessage = "Microphone permission is required for VAD and speech-to-text."
         }
@@ -485,6 +491,20 @@ fun ConsoleScreen(
                 ExpressiveVadCard(
                     telemetry = vadTelemetry,
                     bargeIn = bargeInTelemetry,
+                    followUpActive = followUpActive,
+                    onToggleFollowUp = {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            micPermissionMessage = null
+                            onToggleFollowUp()
+                        } else {
+                            pendingPermissionAction = "followup"
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
                     onToggle = {
                         val granted = ContextCompat.checkSelfPermission(
                             context,
@@ -1137,6 +1157,8 @@ private fun ToolTraceRow(turn: ChatTurn) {
 private fun ExpressiveVadCard(
     telemetry: VadTelemetry,
     bargeIn: BargeInTelemetry = BargeInTelemetry(),
+    followUpActive: Boolean = false,
+    onToggleFollowUp: () -> Unit = {},
     onToggle: () -> Unit
 ) {
     val semantic = BotBridgeThemeTokens.semantic
@@ -1250,24 +1272,37 @@ private fun ExpressiveVadCard(
             }
         }
 
-        if (bargeIn.state != BargeInState.OFF) {
-            val (bColor, bBg) = when (bargeIn.state) {
-                BargeInState.DUCKED -> semantic.amber to semantic.amberContainer
-                BargeInState.ARMED -> semantic.green to semantic.greenContainer
-                BargeInState.INTERRUPTED -> semantic.blue to semantic.blueContainer
+        if (bargeIn.state != BargeInState.OFF || followUpActive) {
+            val (bColor, bBg) = when {
+                bargeIn.state == BargeInState.DUCKED -> semantic.amber to semantic.amberContainer
+                bargeIn.state == BargeInState.ARMED -> semantic.green to semantic.greenContainer
+                bargeIn.state == BargeInState.INTERRUPTED -> semantic.blue to semantic.blueContainer
+                followUpActive -> semantic.green to semantic.greenContainer
                 else -> MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceContainerHigh
             }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ExpressivePillBadge(
-                    text = "BARGE-IN • ${bargeIn.state.label}",
-                    containerColor = bBg,
-                    contentColor = bColor,
-                    dotColor = bColor
-                )
+                if (followUpActive) {
+                    ExpressivePillBadge(
+                        text = "FOLLOW-UP LOOP",
+                        containerColor = semantic.greenContainer,
+                        contentColor = semantic.green,
+                        dotColor = semantic.green
+                    )
+                }
+                if (bargeIn.state != BargeInState.OFF) {
+                    ExpressivePillBadge(
+                        text = "BARGE-IN • ${bargeIn.state.label}",
+                        containerColor = bBg,
+                        contentColor = bColor,
+                        dotColor = bColor
+                    )
+                }
                 if (bargeIn.aecActive) {
                     ExpressivePillBadge(
                         text = "AEC",
@@ -1292,6 +1327,36 @@ private fun ExpressiveVadCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilledTonalButton(
+                onClick = onToggleFollowUp,
+                shape = PillShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = if (followUpActive) semantic.greenContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = if (followUpActive) semantic.green else MaterialTheme.colorScheme.onSurface
+                ),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("followup_toggle_button")
+            ) {
+                Icon(
+                    imageVector = if (followUpActive) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (followUpActive) stringResource(R.string.action_end_followup) else stringResource(R.string.action_followup),
+                    style = MaterialTheme.typography.labelLarge
+                )
             }
         }
     }

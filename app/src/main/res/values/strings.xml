@@ -53,4 +53,6 @@
     <string name="cd_clear_ble_logs">Clear BLE logs</string>
     <string name="label_barge_in_title">Hands-free barge-in</string>
     <string name="label_barge_in_subtitle">AEC + duck-then-cancel + stop keyword grammar</string>
+    <string name="action_followup">Follow-up</string>
+    <string name="action_end_followup">Stop loop</string>
 </resources>

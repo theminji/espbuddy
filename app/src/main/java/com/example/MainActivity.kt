@@ -156,6 +156,7 @@ fun BotBridgeApp(
     val sttState by viewModel.sttState.collectAsStateWithLifecycle()
     val vadTelemetry by viewModel.vadTelemetry.collectAsStateWithLifecycle()
     val bargeInTelemetry by viewModel.bargeInTelemetry.collectAsStateWithLifecycle()
+    val followUpActive by viewModel.followUpActive.collectAsStateWithLifecycle()
     val isTtsReady by viewModel.isTtsReady.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
     val playbackLevel by viewModel.playbackLevel.collectAsStateWithLifecycle()
@@ -304,6 +305,8 @@ fun BotBridgeApp(
                                 },
                                 onSendMessage = { viewModel.handleUserInput(it, source = "UI") },
                                 onToggleMic = viewModel::toggleListening,
+                                followUpActive = followUpActive,
+                                onToggleFollowUp = viewModel::toggleFollowUpSession,
                                 onToggleVad = viewModel::toggleVadMonitor,
                                 onStopSpeaking = viewModel::stopSpeaking,
                                 onReplayAudio = viewModel::replayAudio,
@@ -355,6 +358,7 @@ fun BotBridgeApp(
                                 onUpdateVadConfig = viewModel::updateVadConfig,
                                 bargeInTelemetry = bargeInTelemetry,
                                 onUpdateBargeInConfig = viewModel::updateBargeInConfig,
+                                onUpdateAutoFollowUp = viewModel::updateAutoFollowUp,
                                 onTestVoice = { viewModel.testVoiceSample() },
                                 onPlayChirp = viewModel::playChirpPreview,
                                 onImportOnnx = viewModel::importOnnxModel,
