@@ -1,8 +1,6 @@
 package com.example.audio
 
 import kotlinx.serialization.Serializable
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
@@ -192,7 +190,7 @@ class VoiceActivityDetector(
                     state = VadState.TRAILING_SILENCE
                     silenceAccumMs = frameMs
                 }
-                if (speechAccumMs >= cfg.maxUtteranceMs) {
+                if ((!isSpeechFrame && silenceAccumMs >= cfg.endSilenceMs) || speechAccumMs >= cfg.maxUtteranceMs) {
                     state = VadState.END_OF_SPEECH
                     triggeredEnd = true
                 }
@@ -256,23 +254,27 @@ class VoiceActivityDetector(
             var peakDbfs = -96f
             var lastResult: VadFrameResult? = null
             var activeStartMs: Long? = null
+            var ended = false
             var totalSpeechMs = 0L
             var pos = 0
 
             while (pos < samples.size) {
                 val end = minOf(samples.size, pos + frameSize)
                 val slice = samples.copyOfRange(pos, end)
-                val tMs = (pos * 1000L) / sampleRate
+                val frameEndMs = (end * 1000L) / sampleRate
                 val res = detector.processFrame(slice, slice.size)
+                // An upload can contain more silent frames after the detector returns to idle.
+                if (res.isSpeechFrame) ended = false
+                if (res.triggeredEnd) ended = true
                 lastResult = res
                 if (res.energyDbfs > peakDbfs) peakDbfs = res.energyDbfs
                 if (res.isSpeechFrame) totalSpeechMs += ((slice.size * 1000L) / sampleRate)
 
                 if (res.triggeredStart && activeStartMs == null) {
-                    activeStartMs = (tMs - config.onsetMs).coerceAtLeast(0L)
+                    activeStartMs = (frameEndMs - res.speechDurationMs).coerceAtLeast(0L)
                 }
                 if (res.triggeredEnd && activeStartMs != null) {
-                    val segEnd = (tMs - res.silenceDurationMs).coerceAtLeast(activeStartMs)
+                    val segEnd = (frameEndMs - res.silenceDurationMs).coerceAtLeast(activeStartMs)
                     segments.add(VadSegment(activeStartMs, segEnd, segEnd - activeStartMs))
                     activeStartMs = null
                 }
@@ -284,7 +286,7 @@ class VoiceActivityDetector(
                 segments.add(VadSegment(activeStartMs, totalMs, totalMs - activeStartMs))
             }
 
-            val finalState = lastResult?.state ?: VadState.IDLE
+            val finalState = if (ended) VadState.END_OF_SPEECH else lastResult?.state ?: VadState.IDLE
             val speechDetected = segments.isNotEmpty() || totalSpeechMs >= config.onsetMs
             val shouldStop = finalState == VadState.END_OF_SPEECH
 
@@ -297,53 +299,16 @@ class VoiceActivityDetector(
                 thresholdDbfs = lastResult?.thresholdDbfs ?: config.minEnergyDbfs,
                 totalDurationMs = totalMs,
                 speechDurationMs = totalSpeechMs,
-                trailingSilenceMs = lastResult?.silenceDurationMs ?: 0L,
+                trailingSilenceMs = if (ended) totalMs - segments.last().endMs else lastResult?.silenceDurationMs ?: 0L,
                 segments = segments
             )
         }
 
         fun decodePcmOrWav(bytes: ByteArray, defaultSampleRate: Int): Pair<ShortArray, Int> {
-            val isWav = bytes.size >= 44 &&
-                bytes[0] == 'R'.code.toByte() &&
-                bytes[1] == 'I'.code.toByte() &&
-                bytes[2] == 'F'.code.toByte() &&
-                bytes[3] == 'F'.code.toByte()
-
-            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            if (!isWav) {
-                val count = bytes.size / 2
-                val out = ShortArray(count)
-                for (i in 0 until count) out[i] = bb.short
-                return out to defaultSampleRate
-            }
-
-            var pos = 12
-            var sr = defaultSampleRate
-            var dataStart = 44
-            var dataLen = max(0, bytes.size - 44)
-            while (pos + 8 <= bytes.size) {
-                val chunkId = String(bytes, pos, 4, Charsets.US_ASCII)
-                val size = bb.getInt(pos + 4)
-                pos += 8
-                if (chunkId == "fmt " && pos + 8 <= bytes.size) {
-                    sr = bb.getInt(pos + 4).coerceIn(8000, 48000)
-                } else if (chunkId == "data") {
-                    dataStart = pos
-                    dataLen = if (size > 0 && pos + size <= bytes.size) size else (bytes.size - pos)
-                    break
-                }
-                pos += max(0, size)
-                if (size % 2 == 1) pos++
-            }
-            val count = dataLen / 2
-            val out = ShortArray(count)
-            for (i in 0 until count) {
-                val idx = dataStart + i * 2
-                if (idx + 2 <= bytes.size) {
-                    out[i] = bb.getShort(idx)
-                }
-            }
-            return out to sr
+            val (buffer, sampleRate) = RobotDspProcessor.pcmData(bytes, defaultSampleRate)
+            val samples = ShortArray(buffer.remaining() / 2)
+            buffer.asShortBuffer().get(samples)
+            return samples to sampleRate
         }
     }
 }

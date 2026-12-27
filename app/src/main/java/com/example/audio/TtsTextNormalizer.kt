@@ -22,59 +22,60 @@ object TtsTextNormalizer {
         "July", "August", "September", "October", "November", "December"
     )
 
+    private const val MEASUREMENT = "(-?\\d+(?:\\.\\d+)?)\\s*"
     private val UNIT_EXPANSIONS = listOf(
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*°\\s*f\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}°\\s*f\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} degrees Fahrenheit"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*°\\s*c\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}°\\s*c\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} degrees Celsius"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*°") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}°") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} degrees"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*%") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}%") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} percent"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*kHz\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}kHz\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} kilohertz"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*MHz\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}MHz\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} megahertz"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*Hz\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}Hz\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} hertz"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*ms\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}ms\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} milliseconds"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*mph\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}mph\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} miles per hour"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*km/h\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}km/h\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} kilometers per hour"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*km\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}km\\b") to { m: MatchResult ->
             val v = m.groupValues[1]
             "${decimalToWords(v)} ${if (v == "1") "kilometer" else "kilometers"}"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*GB\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}GB\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} gigabytes"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*MB\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}MB\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} megabytes"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*KB\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}KB\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} kilobytes"
         },
-        Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*dB\\b") to { m: MatchResult ->
+        Regex("(?i)${MEASUREMENT}dB\\b") to { m: MatchResult ->
             "${decimalToWords(m.groupValues[1])} decibels"
         }
     )
 
     fun normalize(raw: String): String {
         var text = raw
-            .replace(Regex("[*_#`~]"), " ")
             .replace(Regex("https?://[^\\s]+"), " link ")
+            .replace(Regex("[*_#`~]"), " ")
             .replace("&", " and ")
             .replace("—", ", ")
             .replace("–", " to ")
