@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.botbridge.vxkprm"
     minSdk = 26
     targetSdk = 37
-    versionCode = 10
-    versionName = "10.0"
+    versionCode = 11
+    versionName = "11.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -125,6 +125,7 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.mlkit.genai.prompt)
   implementation(libs.mlkit.genai.schema)
+  implementation(libs.mlkit.genai.speech.recognition)
   implementation(libs.nanohttpd)
   implementation(libs.onnxruntime.android)
   implementation(libs.vosk.android)

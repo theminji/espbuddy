@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
@@ -88,6 +89,7 @@ import com.example.audio.TtsTextNormalizer
 import com.example.audio.BargeInConfig
 import com.example.audio.BargeInState
 import com.example.audio.BargeInTelemetry
+import com.example.audio.GenAiSpeechState
 import com.example.audio.VadConfig
 import com.example.audio.VoskModelState
 import com.example.data.AgentMemoryEntry
@@ -117,6 +119,9 @@ fun VoiceLabScreen(
     isTtsReady: Boolean,
     importedModels: List<ImportedOnnxModel>,
     voskState: VoskModelState = VoskModelState.NotInstalled,
+    genAiSpeechState: GenAiSpeechState = GenAiSpeechState.Checking,
+    onCheckGenAiSpeech: () -> Unit = {},
+    onDownloadGenAiSpeech: () -> Unit = {},
     memories: List<AgentMemoryEntry> = emptyList(),
     tasks: List<AgentTask> = emptyList(),
     savedMemoryCount: Int = memories.size,
@@ -922,6 +927,128 @@ fun VoiceLabScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            // ML Kit GenAI Speech Recognition (isolated WAV transcription + saved user voice clips)
+            item(key = "genai_speech_asr") {
+                val isReady = genAiSpeechState is GenAiSpeechState.Available
+                val isChecking = genAiSpeechState is GenAiSpeechState.Checking
+                val isDownloading = genAiSpeechState is GenAiSpeechState.Downloading
+                ExpressiveSectionCard {
+                    ExpressiveCardHeader(
+                        icon = Icons.Rounded.AutoAwesome,
+                        title = "GenAI Speech Recognition",
+                        subtitle = "Isolated Gemini Nano-backed transcription for saved voice clips",
+                        badgeColor = when {
+                            isReady -> semantic.greenContainer
+                            isDownloading || genAiSpeechState is GenAiSpeechState.Downloadable -> semantic.blueContainer
+                            else -> semantic.amberContainer
+                        },
+                        iconTint = when {
+                            isReady -> semantic.green
+                            isDownloading || genAiSpeechState is GenAiSpeechState.Downloadable -> semantic.blue
+                            else -> semantic.amber
+                        }
+                    )
+                    when (genAiSpeechState) {
+                        is GenAiSpeechState.Available -> {
+                            ExpressivePillBadge(
+                                text = if (genAiSpeechState.isAdvanced) {
+                                    "NANO ASR • ${genAiSpeechState.modeLabel}"
+                                } else {
+                                    "BASIC ASR • ${genAiSpeechState.modeLabel}"
+                                },
+                                containerColor = semantic.greenContainer,
+                                contentColor = semantic.green,
+                                dotColor = semantic.green
+                            )
+                            Text(
+                                text = "VAD utterances are saved as WAV clips in chat and transcribed in a separate call outside Gemini Nano conversation history.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        GenAiSpeechState.Checking -> {
+                            Text(
+                                text = "Checking ML Kit GenAI Speech Recognition availability...",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = semantic.amber
+                            )
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp).clip(PillShape))
+                        }
+                        GenAiSpeechState.Downloadable -> {
+                            Text(
+                                text = "Speech model is downloadable on this device. Falls back to Vosk / Android STT until ready.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is GenAiSpeechState.Downloading -> {
+                            val mb = genAiSpeechState.bytesDownloaded / (1024f * 1024f)
+                            Text(
+                                text = if (mb > 0f) "Downloading speech pack • ${"%.1f".format(mb)} MB..." else "Downloading speech pack...",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = semantic.blue
+                            )
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp).clip(PillShape))
+                        }
+                        is GenAiSpeechState.Unavailable -> {
+                            Text(
+                                text = "${genAiSpeechState.reason} Using Vosk / Android STT fallback.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is GenAiSpeechState.Error -> {
+                            Text(
+                                text = genAiSpeechState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = semantic.danger
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (genAiSpeechState is GenAiSpeechState.Downloadable) {
+                            Button(
+                                onClick = onDownloadGenAiSpeech,
+                                shape = PillShape,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("download_genai_speech_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download")
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = onCheckGenAiSpeech,
+                            enabled = !isChecking && !isDownloading,
+                            shape = PillShape,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("check_genai_speech_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Check Status")
+                        }
+                    }
                 }
             }
 

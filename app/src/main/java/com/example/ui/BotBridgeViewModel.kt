@@ -14,6 +14,8 @@ import com.example.ai.GeminiNanoEngine
 import com.example.audio.BargeInConfig
 import com.example.audio.BargeInEngine
 import com.example.audio.BargeInTelemetry
+import com.example.audio.GenAiSpeechEngine
+import com.example.audio.GenAiSpeechState
 import com.example.audio.OnnxModelManager
 import com.example.audio.RobotDspProcessor
 import com.example.audio.RobotTtsEngine
@@ -24,6 +26,7 @@ import com.example.audio.SynthesisResult
 import com.example.audio.VadConfig
 import com.example.audio.VadMicMonitor
 import com.example.audio.VadTelemetry
+import com.example.audio.VoiceActivityDetector
 import com.example.audio.VoskModelState
 import com.example.ble.BleUiState
 import com.example.data.ActiveTimer
@@ -65,6 +68,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
+import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -78,6 +82,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val onnxManager = OnnxModelManager(application)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val voskEngine = BridgeStateHolder.getVoskEngine(application)
+    private val genAiSpeechEngine = GenAiSpeechEngine(application)
 
     private val sttEngine: SpeechRecognizerEngine = SpeechRecognizerEngine(
         context = application,
@@ -131,13 +136,15 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val vadMonitor: VadMicMonitor = VadMicMonitor(
         scope = viewModelScope,
         onSpeechTriggered = {
+            val hasOfflineOrGenAi = genAiSpeechEngine.state.value is GenAiSpeechState.Available ||
+                voskEngine.state.value is VoskModelState.Ready
             if (settings.value.vadConfig.autoTriggerAsr &&
                 !sttEngine.state.value.isListening &&
                 !_isBusy.value &&
                 !ttsEngine.isSpeaking.value &&
-                voskEngine.state.value !is VoskModelState.Ready
+                !hasOfflineOrGenAi
             ) {
-                // Without offline Vosk, hand the mic off to SpeechRecognizer cleanly after AudioRecord closes
+                // Without GenAI Speech or offline Vosk, hand the mic off to SpeechRecognizer cleanly after AudioRecord closes
                 mainHandler.post {
                     vadMonitor.stop()
                     BridgeStateHolder.updateDisplayFromText(
@@ -158,28 +165,60 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             }
         },
         onSpeechEnded = {
-            // Handled via onUtteranceCaptured when Vosk is ready
+            // Handled via onUtteranceCaptured when GenAI Speech or Vosk is ready
         },
         onUtteranceCaptured = { pcmBytes, sampleRate ->
+            val genAiState = genAiSpeechEngine.state.value
+            val genAiReady = genAiState is GenAiSpeechState.Available
+            val voskReady = voskEngine.state.value is VoskModelState.Ready
             if (settings.value.vadConfig.autoTriggerAsr &&
                 !_isBusy.value &&
                 !ttsEngine.isSpeaking.value &&
-                voskEngine.state.value is VoskModelState.Ready
+                (genAiReady || voskReady)
             ) {
                 viewModelScope.launch {
                     val t0 = System.currentTimeMillis()
-                    val result = voskEngine.transcribePcmOrWav(pcmBytes, sampleRate)
+                    val wavFile = withContext(Dispatchers.IO) {
+                        genAiSpeechEngine.saveUserVoiceClip(pcmBytes, sampleRate)
+                    }
+                    var transcript = ""
+                    var srcLabel = "VAD-VOSK"
+                    var genAiErr: Throwable? = null
+                    if (genAiReady && wavFile != null) {
+                        val genRes = genAiSpeechEngine.transcribeWavFile(wavFile)
+                        transcript = genRes.getOrNull()?.trim().orEmpty()
+                        genAiErr = genRes.exceptionOrNull()
+                        if (transcript.isNotEmpty()) {
+                            srcLabel = if (genAiState.isAdvanced) "VAD-NANO" else "VAD-GENAI"
+                        }
+                    }
+                    if (transcript.isEmpty() && voskReady) {
+                        val voskRes = voskEngine.transcribePcmOrWav(pcmBytes, sampleRate)
+                        transcript = voskRes.getOrNull()?.trim().orEmpty()
+                        if (transcript.isNotEmpty()) {
+                            srcLabel = "VAD-VOSK"
+                        }
+                    }
                     val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    val transcript = result.getOrNull()?.trim().orEmpty()
                     if (transcript.isNotEmpty()) {
-                        handleUserInput(transcript, source = "VAD-VOSK", sttMs = elapsed)
-                    } else if (BridgeStateHolder.displayFrame.value.listening && !sttEngine.state.value.isListening) {
-                        BridgeStateHolder.updateDisplayFrame(
-                            BridgeStateHolder.displayFrame.value.copy(
-                                listening = false,
-                                emotion = RobotEmotion.IDLE
-                            )
+                        handleUserInput(
+                            rawText = transcript,
+                            source = srcLabel,
+                            sttMs = elapsed,
+                            userAudioPath = wavFile?.absolutePath
                         )
+                    } else {
+                        if (genAiErr != null) {
+                            _toastMessage.value = "Transcription failed: ${genAiErr.localizedMessage ?: "unknown error"}"
+                        }
+                        if (BridgeStateHolder.displayFrame.value.listening && !sttEngine.state.value.isListening) {
+                            BridgeStateHolder.updateDisplayFrame(
+                                BridgeStateHolder.displayFrame.value.copy(
+                                    listening = false,
+                                    emotion = RobotEmotion.IDLE
+                                )
+                            )
+                        }
                     }
                 }
             }
@@ -206,6 +245,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     val apiLogs: StateFlow<List<ApiLogEntry>> = BridgeStateHolder.apiLogs
 
     val voskState: StateFlow<VoskModelState> = voskEngine.state
+    val genAiSpeechState: StateFlow<GenAiSpeechState> = genAiSpeechEngine.state
 
     private val bargeInEngine = BargeInEngine(
         scope = viewModelScope,
@@ -395,6 +435,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
         viewModelScope.launch { nanoEngine.checkStatus() }
+        viewModelScope.launch { genAiSpeechEngine.checkStatus() }
         viewModelScope.launch { onnxManager.refreshModels() }
         BridgeStateHolder.refreshLocalIp()
     }
@@ -669,6 +710,30 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { nanoEngine.downloadModel() }
     }
 
+    fun checkGenAiSpeech() {
+        viewModelScope.launch {
+            val result = genAiSpeechEngine.checkStatus()
+            val label = when (result) {
+                is GenAiSpeechState.Available -> "Ready (${result.modeLabel})"
+                GenAiSpeechState.Downloadable -> "Download available"
+                is GenAiSpeechState.Downloading -> "Downloading..."
+                is GenAiSpeechState.Unavailable -> "Unavailable"
+                is GenAiSpeechState.Error -> "Error: ${result.message}"
+                GenAiSpeechState.Checking -> "Checking..."
+            }
+            _toastMessage.value = "GenAI Speech: $label"
+        }
+    }
+
+    fun downloadGenAiSpeech() {
+        viewModelScope.launch {
+            val res = genAiSpeechEngine.downloadModel()
+            res.onFailure {
+                _toastMessage.value = "Speech download failed: ${it.localizedMessage ?: "error"}"
+            }
+        }
+    }
+
     fun toggleListening() {
         mainHandler.post {
             if (sttEngine.state.value.isListening || _followUpActive.value) {
@@ -854,7 +919,8 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     fun handleUserInput(
         rawText: String,
         source: String = "UI",
-        sttMs: Long = 0L
+        sttMs: Long = 0L,
+        userAudioPath: String? = null
     ) {
         val text = rawText.trim()
         if (text.isEmpty() || _isBusy.value) return
@@ -880,7 +946,8 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 role = ChatTurn.Role.USER,
                 text = text,
                 emotion = RobotEmotion.CURIOUS,
-                source = source
+                source = source,
+                userAudioPath = userAudioPath
             )
             BridgeStateHolder.appendConversationTurn(getApplication(), userTurn)
 
@@ -1148,6 +1215,43 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                     BridgeStateHolder.displayFrame.value.copy(speaking = false)
                 )
             }
+        }
+    }
+
+    fun replayUserVoice(filePath: String, transcript: String) {
+        viewModelScope.launch {
+            val clip = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(filePath)
+                    if (!file.exists() || file.length() <= 44L) return@runCatching null
+                    val raw = file.readBytes()
+                    val (samples, sr) = VoiceActivityDetector.decodePcmOrWav(raw, RobotDspProcessor.TARGET_SAMPLE_RATE)
+                    if (samples.isEmpty()) return@runCatching null
+                    com.example.audio.ProcessedRobotAudio(
+                        wavBytes = raw,
+                        pcmSamples = samples,
+                        sampleRate = sr,
+                        durationMs = (samples.size * 1000L) / sr.coerceAtLeast(1),
+                        waveformBars = RobotDspProcessor.extractWaveformBars(samples, 24)
+                    )
+                }.getOrNull()
+            }
+            if (clip == null) {
+                _toastMessage.value = "Saved voice clip is no longer available"
+                return@launch
+            }
+            BridgeStateHolder.updateDisplayFromText(
+                text = transcript,
+                emotion = RobotEmotion.CURIOUS,
+                style = settings.value.displayStyle,
+                speaking = true,
+                waveform = clip.waveformBars,
+                source = "USER-CLIP"
+            )
+            ttsEngine.playProcessedAudio(clip, useVoiceCommunication = shouldUseCommAudio(settings.value))
+            BridgeStateHolder.updateDisplayFrame(
+                BridgeStateHolder.displayFrame.value.copy(speaking = false)
+            )
         }
     }
 
@@ -1437,6 +1541,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         vadMonitor.stop()
         mainHandler.post { sttEngine.destroy() }
         ttsEngine.shutdown()
+        genAiSpeechEngine.close()
         nanoEngine.close()
         super.onCleared()
     }

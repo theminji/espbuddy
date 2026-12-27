@@ -164,6 +164,7 @@ fun ConsoleScreen(
     onToggleVad: () -> Unit,
     onStopSpeaking: () -> Unit,
     onReplayAudio: (String, String, RobotEmotion) -> Unit,
+    onReplayUserAudio: (String, String) -> Unit = { _, _ -> },
     onSelectDisplayStyle: (DisplayStyle) -> Unit,
     onSelectPreset: (SavedVoicePreset) -> Unit,
     onCheckNano: () -> Unit,
@@ -735,7 +736,11 @@ fun ConsoleScreen(
                         else -> ChatTurnRow(
                             turn = turn,
                             onReplay = {
-                                turn.audioId?.let { id -> onReplayAudio(id, turn.text, turn.emotion) }
+                                if (turn.role == ChatTurn.Role.USER && !turn.userAudioPath.isNullOrBlank()) {
+                                    onReplayUserAudio(turn.userAudioPath, turn.text)
+                                } else {
+                                    turn.audioId?.let { id -> onReplayAudio(id, turn.text, turn.emotion) }
+                                }
                             }
                         )
                     }
@@ -1125,7 +1130,8 @@ private fun ChatTurnRow(
                         fontWeight = FontWeight.Bold,
                         color = if (isUser) MaterialTheme.colorScheme.primary else semantic.green
                     )
-                    if (!isUser && turn.audioId != null) {
+                    val canReplay = (!isUser && turn.audioId != null) || (isUser && !turn.userAudioPath.isNullOrBlank())
+                    if (canReplay) {
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)

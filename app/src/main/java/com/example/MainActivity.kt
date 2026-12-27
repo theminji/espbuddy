@@ -171,6 +171,7 @@ fun BotBridgeApp(
     val contextTokensUsed by viewModel.contextTokensUsed.collectAsStateWithLifecycle()
     val activeTimers by viewModel.activeTimers.collectAsStateWithLifecycle()
     val voskState by viewModel.voskState.collectAsStateWithLifecycle()
+    val genAiSpeechState by viewModel.genAiSpeechState.collectAsStateWithLifecycle()
     val agentMemories by viewModel.agentMemories.collectAsStateWithLifecycle()
     val agentTasks by viewModel.agentTasks.collectAsStateWithLifecycle()
     val nanoToolsSupported by viewModel.nanoToolsSupported.collectAsStateWithLifecycle()
@@ -321,6 +322,7 @@ fun BotBridgeApp(
                                 onToggleVad = viewModel::toggleVadMonitor,
                                 onStopSpeaking = viewModel::stopSpeaking,
                                 onReplayAudio = viewModel::replayAudio,
+                                onReplayUserAudio = viewModel::replayUserVoice,
                                 onSelectDisplayStyle = viewModel::selectDisplayStyle,
                                 onSelectPreset = viewModel::selectPreset,
                                 onCheckNano = viewModel::checkGeminiNano,
@@ -341,6 +343,9 @@ fun BotBridgeApp(
                                 isTtsReady = isTtsReady,
                                 importedModels = importedModels,
                                 voskState = voskState,
+                                genAiSpeechState = genAiSpeechState,
+                                onCheckGenAiSpeech = viewModel::checkGenAiSpeech,
+                                onDownloadGenAiSpeech = viewModel::downloadGenAiSpeech,
                                 memories = agentMemories,
                                 tasks = agentTasks,
                                 savedMemoryCount = agentMemories.size,

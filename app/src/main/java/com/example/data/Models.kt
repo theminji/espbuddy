@@ -306,6 +306,7 @@ data class ChatTurn(
     val text: String,
     val emotion: RobotEmotion = RobotEmotion.HAPPY,
     val audioId: String? = null,
+    val userAudioPath: String? = null,
     val source: String = "UI",
     val trace: PipelineTrace? = null,
     val toolCall: ToolCallRecord? = null,
