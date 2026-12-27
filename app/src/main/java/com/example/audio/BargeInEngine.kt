@@ -119,8 +119,11 @@ class BargeInEngine(
         private const val SAMPLE_RATE = 16000
         private const val FRAME_MS = 30
         private const val PRE_ROLL_FRAMES = 30 // ~900 ms ring buffer so Vosk catches start of "stop"
-        private const val MIN_BARGE_ENERGY_DBFS = -42f
-        private const val FALLBACK_CONFIRM_MS = 650L
+        private const val MIN_BARGE_ENERGY_DBFS = -45f
+        private const val FALLBACK_CONFIRM_MS = 240L
+        private const val DUCK_CONFIRM_MARGIN_RELAX_DB = 3.5f
+        private const val DUCK_SILENCE_HANGOVER_FRAMES = 4 // ~120 ms gap tolerance between syllables
+        private const val MAX_CONSECUTIVE_READ_ERRORS = 5
     }
 
     fun updateConfig(config: BargeInConfig) {
@@ -199,13 +202,7 @@ class BargeInEngine(
                     }
                 }
             }
-            if (AutomaticGainControl.isAvailable()) {
-                runCatching {
-                    activeAgc = AutomaticGainControl.create(sessionId)?.apply {
-                        enabled = true
-                    }
-                }
-            }
+            // Avoid AGC: it boosts room noise and residual TTS bleed, collapsing SNR margin.
         }
 
         audioRecord = record
@@ -224,8 +221,10 @@ class BargeInEngine(
                     onsetMs = config.onsetMs,
                     endSilenceMs = 500,
                     maxUtteranceMs = 5000,
-                    zcrMin = 0.025f,
-                    zcrMax = 0.46f
+                    zcrMin = 0.018f,
+                    zcrMax = 0.48f,
+                    maxNoiseFloorDbfs = if (aecActive) -32f else -28f,
+                    floorUpAlpha = 0.012f
                 )
             )
 
@@ -240,6 +239,8 @@ class BargeInEngine(
 
             var duckedSinceMs = 0L
             var sustainedSpeechSinceDuckMs = 0L
+            var duckSilenceStreak = 0
+            var consecutiveReadErrors = 0
             var interrupts = _telemetry.value.interruptCount
             var lastEnergyEmitMs = 0L
 
@@ -259,7 +260,18 @@ class BargeInEngine(
 
                 while (isActive && currentConfig.enabled) {
                     val read = record.read(rawBuf, 0, rawBuf.size)
-                    if (read <= 0) continue
+                    if (read < 0) {
+                        consecutiveReadErrors++
+                        if (consecutiveReadErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+                            _telemetry.value = _telemetry.value.copy(
+                                error = "Barge-in mic read error ($read)"
+                            )
+                            break
+                        }
+                        continue
+                    }
+                    if (read == 0) continue
+                    consecutiveReadErrors = 0
 
                     val cfg = currentConfig
                     vad.config = vad.config.copy(
@@ -267,7 +279,7 @@ class BargeInEngine(
                         onsetMs = cfg.onsetMs
                     )
 
-                    // Light speech-band conditioning to reject desk rumble & hiss before VAD.
+                    // Light speech-band conditioning (120 Hz - 3.8 kHz) strips rumble/hiss while keeping fundamentals.
                     bandpass.filterInto(rawBuf, filteredBuf, read)
                     val vadRes = vad.processFrame(filteredBuf, read)
                     val frameBytes = shortsToLeBytes(rawBuf, read)
@@ -282,6 +294,7 @@ class BargeInEngine(
                             setDucked(true, cfg.duckVolume)
                             duckedSinceMs = now
                             sustainedSpeechSinceDuckMs = if (vadRes.isSpeechFrame) FRAME_MS.toLong() else 0L
+                            duckSilenceStreak = 0
                             // Replay pre-roll audio into Vosk so the start of "stop"/"wait" isn't clipped.
                             grammarRecognizer?.let { rec ->
                                 runCatching { rec.reset() }
@@ -297,8 +310,19 @@ class BargeInEngine(
                             )
                         }
                     } else {
-                        if (vadRes.isSpeechFrame) {
+                        // Once TTS is ducked, speaker echo drops significantly so allow a slightly relaxed confirm gate
+                        // plus a brief syllable-gap hangover so short words like "wait" or "hold on" reliably trigger.
+                        val confirmThreshold = (vadRes.thresholdDbfs - DUCK_CONFIRM_MARGIN_RELAX_DB)
+                            .coerceAtLeast(MIN_BARGE_ENERGY_DBFS)
+                        val isConfirmedVoiceFrame = vadRes.isSpeechFrame || vadRes.energyDbfs >= confirmThreshold
+                        if (isConfirmedVoiceFrame) {
                             sustainedSpeechSinceDuckMs += FRAME_MS
+                            duckSilenceStreak = 0
+                        } else {
+                            duckSilenceStreak++
+                            if (duckSilenceStreak > DUCK_SILENCE_HANGOVER_FRAMES) {
+                                sustainedSpeechSinceDuckMs = (sustainedSpeechSinceDuckMs - FRAME_MS).coerceAtLeast(0L)
+                            }
                         }
 
                         var matched: String? = null
@@ -441,14 +465,14 @@ class BargeInEngine(
     }
 
     /**
-     * Lightweight 1-pole speech-band filter (~220 Hz HPF + ~3.6 kHz LPF) to strip low desk
-     * thumps and high-frequency hiss before feeding frames into the adaptive VAD.
+     * Lightweight 1-pole speech-band filter (~120 Hz HPF + ~3.8 kHz LPF) to strip low desk
+     * thumps and high-frequency hiss while preserving male and female vocal fundamentals.
      */
     private class SpeechBandpassFilter(sampleRate: Float) {
-        private val hpRc = 1.0f / (2f * PI.toFloat() * 220f)
+        private val hpRc = 1.0f / (2f * PI.toFloat() * 120f)
         private val dt = 1.0f / sampleRate
         private val hpAlpha = hpRc / (hpRc + dt)
-        private val lpRc = 1.0f / (2f * PI.toFloat() * 3600f)
+        private val lpRc = 1.0f / (2f * PI.toFloat() * 3800f)
         private val lpAlpha = dt / (lpRc + dt)
 
         private var prevIn = 0f

@@ -1446,6 +1446,13 @@ private fun ExpressiveVadCard(
                         contentColor = semantic.blue
                     )
                 }
+                if (bargeIn.state == BargeInState.ARMED || bargeIn.state == BargeInState.DUCKED) {
+                    ExpressivePillBadge(
+                        text = "${bargeIn.energyDbfs.toInt()}/${bargeIn.thresholdDbfs.toInt()} dB",
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 bargeIn.lastMatchedKeyword?.let { kw ->
                     Text(
                         text = "last: \"$kw\"",
@@ -1456,6 +1463,15 @@ private fun ExpressiveVadCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+            bargeIn.error?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = semantic.danger,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 

@@ -20,7 +20,9 @@ data class VadConfig(
     val maxUtteranceMs: Int = 15000,
     val zcrMin: Float = 0.02f,         // filters DC/very low desk thumps
     val zcrMax: Float = 0.48f,         // filters pure white-noise hiss
-    val autoTriggerAsr: Boolean = false
+    val autoTriggerAsr: Boolean = false,
+    val maxNoiseFloorDbfs: Float = -20f,
+    val floorUpAlpha: Float = 0.025f
 )
 
 enum class VadState {
@@ -111,8 +113,9 @@ class VoiceActivityDetector(
 
         // Slowly adapt noise floor when not firmly inside speech
         if (state == VadState.IDLE || state == VadState.ONSET) {
-            val alpha = if (energyDbfs < noiseFloorDbfs) 0.18f else 0.025f
-            noiseFloorDbfs = (noiseFloorDbfs * (1f - alpha) + energyDbfs * alpha).coerceIn(-75f, -20f)
+            val alpha = if (energyDbfs < noiseFloorDbfs) 0.18f else cfg.floorUpAlpha.coerceIn(0.002f, 0.1f)
+            noiseFloorDbfs = (noiseFloorDbfs * (1f - alpha) + energyDbfs * alpha)
+                .coerceIn(-75f, cfg.maxNoiseFloorDbfs.coerceIn(-50f, -15f))
         }
 
         val thresholdDbfs = max(cfg.minEnergyDbfs, noiseFloorDbfs + cfg.marginDb)

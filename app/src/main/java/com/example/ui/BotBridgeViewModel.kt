@@ -54,6 +54,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -165,12 +168,12 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                         listening = true,
                         source = "BARGE-IN"
                     )
-                    // Give AudioRecord ~140ms to fully release the mic before SpeechRecognizer starts
+                    // Give AudioRecord ~220ms to fully release the mic before SpeechRecognizer starts
                     mainHandler.postDelayed({
                         if (!sttEngine.state.value.isListening && !_isBusy.value) {
                             sttEngine.startListening()
                         }
-                    }, 140L)
+                    }, 220L)
                 }
             }
         }
@@ -238,7 +241,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             settingsStore.settingsFlow.collect { latest ->
                 BridgeStateHolder.latestSettings = latest
                 vadMonitor.updateConfig(latest.vadConfig)
-                bargeInEngine.updateConfig(latest.bargeInConfig)
+                bargeInEngine.updateConfig(effectiveBargeInConfig(latest.bargeInConfig, _followUpActive.value))
                 val presetLabel = latest.allPresets.firstOrNull { it.id == latest.selectedPresetId }?.name ?: "Custom"
                 val onnxName = onnxManager.models.value.firstOrNull { it.id == latest.activeOnnxModelId }?.fileName
                 BridgeStateHolder.updateServerState {
@@ -254,20 +257,30 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
         viewModelScope.launch {
-            ttsEngine.isSpeaking.collect { speaking ->
-                val cfg = settings.value.bargeInConfig
-                val effectiveBargeIn = if (cfg.enabled) cfg else cfg.copy(enabled = _followUpActive.value)
-                val hasMic = ContextCompat.checkSelfPermission(
-                    getApplication(),
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (speaking && effectiveBargeIn.enabled && hasMic && !sttEngine.state.value.isListening) {
+            data class BargeInGate(
+                val speaking: Boolean,
+                val listening: Boolean,
+                val config: BargeInConfig,
+                val followUp: Boolean
+            )
+            combine(
+                ttsEngine.isSpeaking,
+                sttEngine.state.map { it.isListening }.distinctUntilChanged(),
+                settings.map { it.bargeInConfig }.distinctUntilChanged(),
+                _followUpActive
+            ) { speaking, listening, cfg, followUp ->
+                BargeInGate(speaking, listening, cfg, followUp)
+            }.collect { gate ->
+                val effectiveBargeIn = effectiveBargeInConfig(gate.config, gate.followUp)
+                bargeInEngine.updateConfig(effectiveBargeIn)
+                val hasMic = hasMicPermission()
+                if (gate.speaking && effectiveBargeIn.enabled && hasMic && !gate.listening) {
                     // Release generic VAD monitor so AudioRecord has exclusive AEC capture
                     if (vadMonitor.telemetry.value.isMonitoring) {
                         vadMonitor.stop()
                     }
                     bargeInEngine.startArming(effectiveBargeIn)
-                } else if (!speaking) {
+                } else if (!gate.speaking || !effectiveBargeIn.enabled || gate.listening) {
                     bargeInEngine.stop(keepStandby = effectiveBargeIn.enabled)
                 }
             }
@@ -670,6 +683,10 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun effectiveBargeInConfig(cfg: BargeInConfig, followUp: Boolean): BargeInConfig {
+        return if (cfg.enabled) cfg else cfg.copy(enabled = followUp)
+    }
+
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(
             getApplication(),
@@ -737,6 +754,9 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         if (text.isEmpty() || _isBusy.value) return
 
         followUpListenJob?.cancel()
+        if (sttEngine.state.value.isListening) {
+            mainHandler.post { sttEngine.stopListening() }
+        }
         activePipelineJob?.cancel()
         activePipelineJob = viewModelScope.launch {
             _isBusy.value = true
