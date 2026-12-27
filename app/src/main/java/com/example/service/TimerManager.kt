@@ -10,7 +10,9 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.ActiveTimer
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -20,18 +22,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Process-wide concurrent timer queue that keeps running inside the foreground service even when
  * the Compose UI is closed. Posts high-priority completion alerts and optionally hands off to
  * the system Clock app via `AlarmClock.ACTION_SET_TIMER`.
  */
-class TimerManager(private val appContext: Context) {
+class TimerManager(
+    private val appContext: Context,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default
+) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val jobs = ConcurrentHashMap<String, Job>()
-    private val timersMap = ConcurrentHashMap<String, ActiveTimer>()
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val jobs = mutableMapOf<String, Job>()
+    private val timersMap = mutableMapOf<String, ActiveTimer>()
 
     private val _activeTimers = MutableStateFlow<List<ActiveTimer>>(emptyList())
     val activeTimers: StateFlow<List<ActiveTimer>> = _activeTimers.asStateFlow()
@@ -83,32 +87,40 @@ class TimerManager(private val appContext: Context) {
             fireAtMs = now + safeSecs * 1000L,
             createdAtMs = now
         )
-        timersMap[id] = timer
-        publishSorted()
-
-        if (useSystemAlarmClock) {
-            launchSystemTimerIntent(safeSecs, cleanLabel)
-        }
-
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             while (true) {
                 val remainingMs = timer.fireAtMs - System.currentTimeMillis()
                 if (remainingMs <= 0L) break
                 val remSecs = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
-                timersMap[id] = timer.copy(remainingSeconds = remSecs)
-                publishSorted()
+                synchronized(this@TimerManager) {
+                    if (jobs[id] !== coroutineContext[Job]) return@launch
+                    timersMap[id] = timer.copy(remainingSeconds = remSecs)
+                    publishSorted()
+                }
                 delay(minOf(remainingMs, 1000L))
             }
-            timersMap.remove(id)
-            jobs.remove(id)
-            publishSorted()
+            synchronized(this@TimerManager) {
+                if (jobs[id] !== coroutineContext[Job]) return@launch
+                timersMap.remove(id)
+                jobs.remove(id)
+                publishSorted()
+            }
             postCompletionNotification(timer)
             onTimerFired?.invoke(timer)
         }
-        jobs[id] = job
+        synchronized(this) {
+            // Observers can cancel immediately when the timer becomes visible.
+            jobs[id] = job
+            timersMap[id] = timer
+            publishSorted()
+        }
+        if (job.start() && useSystemAlarmClock) {
+            launchSystemTimerIntent(safeSecs, cleanLabel)
+        }
         return timer
     }
 
+    @Synchronized
     fun cancelTimer(timerId: String): Boolean {
         val job = jobs.remove(timerId)
         val removed = timersMap.remove(timerId)
@@ -117,6 +129,7 @@ class TimerManager(private val appContext: Context) {
         return removed != null
     }
 
+    @Synchronized
     fun clearAll() {
         jobs.values.forEach { it.cancel() }
         jobs.clear()
