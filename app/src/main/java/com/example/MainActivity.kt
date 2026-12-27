@@ -155,6 +155,7 @@ fun BotBridgeApp(
     val nanoState by viewModel.nanoState.collectAsStateWithLifecycle()
     val sttState by viewModel.sttState.collectAsStateWithLifecycle()
     val vadTelemetry by viewModel.vadTelemetry.collectAsStateWithLifecycle()
+    val bargeInTelemetry by viewModel.bargeInTelemetry.collectAsStateWithLifecycle()
     val isTtsReady by viewModel.isTtsReady.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
     val playbackLevel by viewModel.playbackLevel.collectAsStateWithLifecycle()
@@ -277,6 +278,7 @@ fun BotBridgeApp(
                                 nanoState = nanoState,
                                 sttState = sttState,
                                 vadTelemetry = vadTelemetry,
+                                bargeInTelemetry = bargeInTelemetry,
                                 serverState = serverState,
                                 bleState = bleState,
                                 displayFrame = displayFrame,
@@ -351,6 +353,8 @@ fun BotBridgeApp(
                                 onUpdatePreprocessTts = viewModel::updatePreprocessTts,
                                 onUpdateToolsEnabled = viewModel::updateToolsEnabled,
                                 onUpdateVadConfig = viewModel::updateVadConfig,
+                                bargeInTelemetry = bargeInTelemetry,
+                                onUpdateBargeInConfig = viewModel::updateBargeInConfig,
                                 onTestVoice = { viewModel.testVoiceSample() },
                                 onPlayChirp = viewModel::playChirpPreview,
                                 onImportOnnx = viewModel::importOnnxModel,

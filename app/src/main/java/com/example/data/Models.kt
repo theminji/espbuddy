@@ -390,7 +390,8 @@ data class BotSettings(
     val bleLastDeviceName: String = "",
     val apiAuthToken: String = "",
     val bleStreamAudioDownlink: Boolean = false,
-    val useAlarmClockForTimers: Boolean = false
+    val useAlarmClockForTimers: Boolean = false,
+    val bargeInConfig: com.example.audio.BargeInConfig = com.example.audio.BargeInConfig()
 ) {
     val allPresets: List<SavedVoicePreset>
         get() = BUILT_IN_PRESETS + customPresets

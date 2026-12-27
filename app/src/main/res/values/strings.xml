@@ -51,4 +51,6 @@
     <string name="cd_threads_button">Open conversation threads and export</string>
     <string name="cd_clear_api_logs">Clear API logs</string>
     <string name="cd_clear_ble_logs">Clear BLE logs</string>
+    <string name="label_barge_in_title">Hands-free barge-in</string>
+    <string name="label_barge_in_subtitle">AEC + duck-then-cancel + stop keyword grammar</string>
 </resources>

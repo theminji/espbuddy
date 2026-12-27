@@ -1,13 +1,19 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AgentOrchestrator
 import com.example.ai.GeminiNanoEngine
+import com.example.audio.BargeInConfig
+import com.example.audio.BargeInEngine
+import com.example.audio.BargeInTelemetry
 import com.example.audio.OnnxModelManager
 import com.example.audio.RobotDspProcessor
 import com.example.audio.RobotTtsEngine
@@ -119,6 +125,37 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val voskEngine = BridgeStateHolder.getVoskEngine(application)
     val voskState: StateFlow<VoskModelState> = voskEngine.state
 
+    private val bargeInEngine = BargeInEngine(
+        scope = viewModelScope,
+        voskEngine = voskEngine,
+        onDuckChanged = { ducked, duckVolume ->
+            ttsEngine.setDucking(ducked, duckVolume)
+        },
+        onInterruptConfirmed = { matchedKeyword ->
+            mainHandler.post {
+                val cfg = settings.value.bargeInConfig
+                stopSpeaking()
+                _toastMessage.value = "Interrupted (\"$matchedKeyword\")"
+                if (cfg.autoResumeListeningAfterInterrupt) {
+                    BridgeStateHolder.updateDisplayFromText(
+                        text = "Listening...",
+                        emotion = RobotEmotion.LISTENING,
+                        style = settings.value.displayStyle,
+                        listening = true,
+                        source = "BARGE-IN"
+                    )
+                    // Give AudioRecord ~140ms to fully release the mic before SpeechRecognizer starts
+                    mainHandler.postDelayed({
+                        if (!sttEngine.state.value.isListening && !_isBusy.value) {
+                            sttEngine.startListening()
+                        }
+                    }, 140L)
+                }
+            }
+        }
+    )
+    val bargeInTelemetry: StateFlow<BargeInTelemetry> = bargeInEngine.telemetry
+
     val turns: StateFlow<List<ChatTurn>> = BridgeStateHolder.conversationTurns
     val threads: StateFlow<List<ConversationThreadMeta>> = BridgeStateHolder.threads
     val activeThreadId: StateFlow<String> = BridgeStateHolder.activeThreadId
@@ -174,6 +211,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             settingsStore.settingsFlow.collect { latest ->
                 BridgeStateHolder.latestSettings = latest
                 vadMonitor.updateConfig(latest.vadConfig)
+                bargeInEngine.updateConfig(latest.bargeInConfig)
                 val presetLabel = latest.allPresets.firstOrNull { it.id == latest.selectedPresetId }?.name ?: "Custom"
                 val onnxName = onnxManager.models.value.firstOrNull { it.id == latest.activeOnnxModelId }?.fileName
                 BridgeStateHolder.updateServerState {
@@ -185,6 +223,24 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                         BridgeStateHolder.refreshLocalIp()
                         EspBridgeForegroundService.start(getApplication(), latest.port)
                     }
+                }
+            }
+        }
+        viewModelScope.launch {
+            ttsEngine.isSpeaking.collect { speaking ->
+                val cfg = settings.value.bargeInConfig
+                val hasMic = ContextCompat.checkSelfPermission(
+                    getApplication(),
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (speaking && cfg.enabled && hasMic && !sttEngine.state.value.isListening) {
+                    // Release generic VAD monitor so AudioRecord has exclusive AEC capture
+                    if (vadMonitor.telemetry.value.isMonitoring) {
+                        vadMonitor.stop()
+                    }
+                    bargeInEngine.startArming(cfg)
+                } else if (!speaking) {
+                    bargeInEngine.stop(keepStandby = cfg.enabled)
                 }
             }
         }
@@ -412,10 +468,19 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { settingsStore.updateVadConfig(config) }
     }
 
+    fun updateBargeInConfig(config: BargeInConfig) {
+        bargeInEngine.updateConfig(config)
+        viewModelScope.launch { settingsStore.updateBargeInConfig(config) }
+    }
+
     fun stopSpeaking() {
+        bargeInEngine.stop(keepStandby = settings.value.bargeInConfig.enabled)
         activePipelineJob?.cancel()
         activePipelineJob = null
         ttsEngine.stopPlayback()
+        if (bleState.value.isConnected) {
+            EspBridgeForegroundService.bleSendStopAudio(getApplication())
+        }
         _isBusy.value = false
         BridgeStateHolder.updateDisplayFrame(displayFrame.value.copy(speaking = false))
     }
@@ -471,8 +536,9 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             val totalTtsMs = AtomicLong(0L)
             val totalDspMs = AtomicLong(0L)
             val ttfaMs = AtomicLong(0L)
+            val useCommAudio = currentSettings.bargeInConfig.enabled && currentSettings.bargeInConfig.useAecAndNs
             val playbackSession = if (currentSettings.autoSpeak) {
-                ttsEngine.openStreamingPlayback()
+                ttsEngine.openStreamingPlayback(useVoiceCommunication = useCommAudio)
             } else null
 
             try {
@@ -984,6 +1050,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         BridgeStateHolder.registerTimerSpeechCallback(null)
+        bargeInEngine.stop(keepStandby = false)
         vadMonitor.stop()
         mainHandler.post { sttEngine.destroy() }
         ttsEngine.shutdown()

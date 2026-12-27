@@ -52,6 +52,10 @@ class RobotTtsEngine(private val context: Context) {
     private val synthMutex = Mutex()
     @Volatile
     private var currentTrack: AudioTrack? = null
+    @Volatile
+    private var targetGain: Float = 1.0f
+    @Volatile
+    private var currentGain: Float = 1.0f
 
     init {
         initializeEngine()
@@ -204,7 +208,10 @@ class RobotTtsEngine(private val context: Context) {
      * Keeps a single MODE_STREAM AudioTrack open across consecutive sentence chunks so playback
      * starts immediately on chunk 0 without clicks or re-initialization overhead.
      */
-    inner class StreamingPlaybackSession(private val sampleRate: Int = RobotDspProcessor.TARGET_SAMPLE_RATE) {
+    inner class StreamingPlaybackSession(
+        private val sampleRate: Int = RobotDspProcessor.TARGET_SAMPLE_RATE,
+        private val useVoiceCommunication: Boolean = false
+    ) {
         private var player: AudioTrack? = null
         private var started = false
 
@@ -217,10 +224,16 @@ class RobotTtsEngine(private val context: Context) {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(4096)
 
+            val usage = if (useVoiceCommunication) {
+                AudioAttributes.USAGE_VOICE_COMMUNICATION
+            } else {
+                AudioAttributes.USAGE_MEDIA
+            }
+
             val created = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(usage)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -237,6 +250,7 @@ class RobotTtsEngine(private val context: Context) {
 
             player = created
             currentTrack = created
+            runCatching { created.setVolume(currentGain.coerceIn(0f, 1f)) }
             speakingFlow.value = true
             created.play()
             started = true
@@ -256,7 +270,16 @@ class RobotTtsEngine(private val context: Context) {
                     val sample = audio.pcmSamples[i] / 32768.0
                     energy += sample * sample
                 }
-                levelFlow.value = (sqrt(energy / count).toFloat() * 3.0f).coerceIn(0f, 1f)
+                // Smoothly ramp AudioTrack volume toward targetGain (no click/pop during duck/restore)
+                val desired = targetGain.coerceIn(0.02f, 1.0f)
+                val cur = currentGain
+                if (kotlin.math.abs(cur - desired) > 0.01f) {
+                    val alpha = if (desired < cur) 0.45f else 0.20f // duck fast, restore smoothly
+                    val next = cur + (desired - cur) * alpha
+                    currentGain = if (kotlin.math.abs(next - desired) <= 0.01f) desired else next
+                    runCatching { track.setVolume(currentGain) }
+                }
+                levelFlow.value = (sqrt(energy / count).toFloat() * 3.0f * currentGain).coerceIn(0f, 1f)
                 track.write(audio.pcmSamples, pos, count)
                 pos = end
             }
@@ -275,19 +298,36 @@ class RobotTtsEngine(private val context: Context) {
             }
             player = null
             started = false
+            targetGain = 1.0f
+            currentGain = 1.0f
             levelFlow.value = 0f
             speakingFlow.value = false
         }
     }
 
-    fun openStreamingPlayback(sampleRate: Int = RobotDspProcessor.TARGET_SAMPLE_RATE): StreamingPlaybackSession {
-        stopPlayback()
-        cancelPlaybackFlag.set(false)
-        return StreamingPlaybackSession(sampleRate)
+    fun setDucking(ducked: Boolean, duckVolume: Float = 0.20f) {
+        val desired = if (ducked) duckVolume.coerceIn(0.05f, 0.6f) else 1.0f
+        targetGain = desired
+        // Apply an immediate partial nudge for instant perceived ducking without abrupt cut
+        if (ducked) {
+            currentGain = desired
+            runCatching { currentTrack?.setVolume(desired) }
+        }
     }
 
-    suspend fun playProcessedAudio(audio: ProcessedRobotAudio) {
-        val session = openStreamingPlayback(audio.sampleRate)
+    fun openStreamingPlayback(
+        sampleRate: Int = RobotDspProcessor.TARGET_SAMPLE_RATE,
+        useVoiceCommunication: Boolean = false
+    ): StreamingPlaybackSession {
+        stopPlayback()
+        cancelPlaybackFlag.set(false)
+        targetGain = 1.0f
+        currentGain = 1.0f
+        return StreamingPlaybackSession(sampleRate, useVoiceCommunication)
+    }
+
+    suspend fun playProcessedAudio(audio: ProcessedRobotAudio, useVoiceCommunication: Boolean = false) {
+        val session = openStreamingPlayback(audio.sampleRate, useVoiceCommunication)
         try {
             session.writeChunk(audio)
         } finally {
@@ -297,6 +337,8 @@ class RobotTtsEngine(private val context: Context) {
 
     fun stopPlayback() {
         cancelPlaybackFlag.set(true)
+        targetGain = 1.0f
+        currentGain = 1.0f
         currentTrack?.let { player ->
             runCatching {
                 player.pause()

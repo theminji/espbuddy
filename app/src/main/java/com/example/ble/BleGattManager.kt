@@ -727,6 +727,22 @@ class BleGattManager(
         return totalChunks
     }
 
+    suspend fun sendStopAudioCommand(): Boolean {
+        if (!_uiState.value.isConnected) return false
+        val frame = BleBinaryFrame(
+            kind = BlePacketKind.CONTROL,
+            seq = 0,
+            payload = byteArrayOf(BleControlCmd.STOP_AUDIO)
+        ).encode()
+        val ok = sendBinaryFrame(frame, BleProtocol.MAX_CHUNK_BYTES) > 0
+        addLog(
+            if (ok) BleLogDirection.TX else BleLogDirection.ERR,
+            if (ok) "Sent STOP_AUDIO (barge-in cancel)" else "Failed to send STOP_AUDIO",
+            frame.size
+        )
+        return ok
+    }
+
     fun recordLastAsr(text: String) {
         _uiState.update { it.copy(lastAsrText = text) }
         addLog(BleLogDirection.RX, "Offline ASR: \"$text\"")

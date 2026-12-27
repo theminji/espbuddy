@@ -83,6 +83,9 @@ import com.example.R
 import com.example.ai.AgentToolRegistry
 import com.example.ai.SystemPromptBuilder
 import com.example.audio.TtsTextNormalizer
+import com.example.audio.BargeInConfig
+import com.example.audio.BargeInState
+import com.example.audio.BargeInTelemetry
 import com.example.audio.VadConfig
 import com.example.audio.VoskModelState
 import com.example.data.AgentMemoryEntry
@@ -138,6 +141,8 @@ fun VoiceLabScreen(
     onUpdatePreprocessTts: (Boolean) -> Unit,
     onUpdateToolsEnabled: (Boolean) -> Unit,
     onUpdateVadConfig: (VadConfig) -> Unit,
+    bargeInTelemetry: BargeInTelemetry = BargeInTelemetry(),
+    onUpdateBargeInConfig: (BargeInConfig) -> Unit = {},
     onTestVoice: () -> Unit,
     onPlayChirp: () -> Unit,
     onImportOnnx: (Uri) -> Unit,
@@ -639,6 +644,244 @@ fun VoiceLabScreen(
                             modifier = Modifier.testTag("vad_auto_asr_toggle")
                         )
                     }
+                }
+            }
+
+            // Hands-free Barge-In (AEC + Duck-then-Cancel + Stop Grammar) card
+            item(key = "barge_in_settings") {
+                val bi = settings.bargeInConfig
+                val voskReady = voskState is VoskModelState.Ready
+                ExpressiveSectionCard {
+                    ExpressiveCardHeader(
+                        icon = Icons.Rounded.GraphicEq,
+                        title = stringResource(R.string.label_barge_in_title),
+                        subtitle = stringResource(R.string.label_barge_in_subtitle),
+                        badgeColor = when (bargeInTelemetry.state) {
+                            BargeInState.DUCKED -> semantic.amberContainer
+                            BargeInState.ARMED -> semantic.greenContainer
+                            BargeInState.INTERRUPTED -> semantic.blueContainer
+                            else -> MaterialTheme.colorScheme.tertiaryContainer
+                        },
+                        iconTint = when (bargeInTelemetry.state) {
+                            BargeInState.DUCKED -> semantic.amber
+                            BargeInState.ARMED -> semantic.green
+                            BargeInState.INTERRUPTED -> semantic.blue
+                            else -> MaterialTheme.colorScheme.onTertiaryContainer
+                        }
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ExpressivePillBadge(
+                            text = if (bargeInTelemetry.aecAvailable) "AEC HW" else "AEC N/A",
+                            containerColor = if (bargeInTelemetry.aecAvailable && bi.useAecAndNs) semantic.greenContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = if (bargeInTelemetry.aecAvailable && bi.useAecAndNs) semantic.green else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        ExpressivePillBadge(
+                            text = if (voskReady) "VOSK KWS" else "NO VOSK",
+                            containerColor = if (voskReady) semantic.blueContainer else semantic.amberContainer,
+                            contentColor = if (voskReady) semantic.blue else semantic.amber
+                        )
+                        ExpressivePillBadge(
+                            text = bargeInTelemetry.state.label,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enable voice interrupt", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Arms automatically while BotBridge is speaking",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = bi.enabled,
+                            onCheckedChange = { onUpdateBargeInConfig(bi.copy(enabled = it)) },
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier.testTag("barge_in_enabled_toggle")
+                        )
+                    }
+
+                    if (bi.enabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Echo canceller & noise suppressor", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Uses VOICE_COMMUNICATION path to ignore self-speech",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = bi.useAecAndNs,
+                                onCheckedChange = { onUpdateBargeInConfig(bi.copy(useAecAndNs = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier.testTag("barge_in_aec_toggle")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Require stop keyword or wake phrase", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Ignores background conversations via Vosk grammar",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = bi.requireKeyword,
+                                onCheckedChange = { onUpdateBargeInConfig(bi.copy(requireKeyword = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier.testTag("barge_in_keyword_toggle")
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = bi.wakePhrase,
+                            onValueChange = { onUpdateBargeInConfig(bi.copy(wakePhrase = it)) },
+                            label = { Text("Optional wake phrase (e.g. hey bot)") },
+                            singleLine = true,
+                            shape = ExpressiveInnerShape,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                unfocusedBorderColor = Color.Transparent,
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("barge_in_wake_input")
+                        )
+
+                        OutlinedTextField(
+                            value = bi.stopKeywords,
+                            onValueChange = { onUpdateBargeInConfig(bi.copy(stopKeywords = it)) },
+                            label = { Text("Stop keywords (comma-separated)") },
+                            minLines = 1,
+                            maxLines = 2,
+                            shape = ExpressiveInnerShape,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                unfocusedBorderColor = Color.Transparent,
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("barge_in_keywords_input")
+                        )
+
+                        ExpressiveSliderRow(
+                            label = "Duck volume during check",
+                            valueText = "${(bi.duckVolume * 100).roundToInt()}%",
+                            value = bi.duckVolume,
+                            range = 0.05f..0.50f,
+                            onValueChange = { onUpdateBargeInConfig(bi.copy(duckVolume = it)) }
+                        )
+                        ExpressiveSliderRow(
+                            label = "Barge-in SNR margin",
+                            valueText = "+${"%.1f".format(bi.marginDb)} dB",
+                            value = bi.marginDb,
+                            range = 6f..22f,
+                            onValueChange = { onUpdateBargeInConfig(bi.copy(marginDb = it)) }
+                        )
+                        ExpressiveSliderRow(
+                            label = "Speech onset to duck",
+                            valueText = "${bi.onsetMs} ms",
+                            value = bi.onsetMs.toFloat(),
+                            range = 150f..600f,
+                            onValueChange = { onUpdateBargeInConfig(bi.copy(onsetMs = it.roundToInt())) }
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Listen immediately after interrupt", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Opens STT right after cancelling reply",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = bi.autoResumeListeningAfterInterrupt,
+                                onCheckedChange = { onUpdateBargeInConfig(bi.copy(autoResumeListeningAfterInterrupt = it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier.testTag("barge_in_autoresume_toggle")
+                            )
+                        }
+
+                        if (!voskReady) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Fallback without Vosk", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "Allow sustained loud speech to cancel without keyword check",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = semantic.amber
+                                    )
+                                }
+                                Switch(
+                                    checked = bi.allowVoiceCancelWithoutVosk,
+                                    onCheckedChange = { onUpdateBargeInConfig(bi.copy(allowVoiceCancelWithoutVosk = it)) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                                    ),
+                                    modifier = Modifier.testTag("barge_in_fallback_toggle")
+                                )
+                            }
+                        }
+
+                        bargeInTelemetry.error?.let { err ->
+                            Text(text = err, style = MaterialTheme.typography.bodySmall, color = semantic.danger)
+                        }
+                    }
+
+                    Text(
+                        text = "Tip: keep mic and speaker on the same device (phone or ESP32-S3 with ESP-SR) so echo cancellation stays locked without wireless drift.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 

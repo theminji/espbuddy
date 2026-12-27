@@ -10,6 +10,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -283,6 +285,23 @@ class VoskAsrEngine(context: Context) {
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    /**
+     * Opens a streaming constrained-grammar Vosk [Recognizer] strictly restricted to the provided
+     * barge-in phrases plus `"[unk]"`, so unrelated room conversation words are ignored.
+     * Caller is responsible for closing the returned recognizer.
+     */
+    suspend fun openGrammarRecognizer(phrases: List<String>): Recognizer? = withContext(Dispatchers.IO) {
+        if (phrases.isEmpty()) return@withContext null
+        val ready = ensureLoaded()
+        if (!ready) return@withContext null
+        val activeModel = model ?: return@withContext null
+        val normalized = (phrases.map { it.trim().lowercase() }.filter { it.isNotEmpty() } + "[unk]").distinct()
+        val grammarJson = JsonArray(normalized.map { JsonPrimitive(it) }).toString()
+        runCatching {
+            Recognizer(activeModel, TARGET_SAMPLE_RATE.toFloat(), grammarJson)
+        }.getOrNull()
     }
 
     private fun parseVoskText(rawJson: String): String {

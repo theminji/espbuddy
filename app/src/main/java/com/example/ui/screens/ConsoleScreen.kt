@@ -82,6 +82,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.audio.BargeInState
+import com.example.audio.BargeInTelemetry
 import com.example.audio.SttUiState
 import com.example.audio.VadState
 import com.example.audio.VadTelemetry
@@ -116,6 +118,7 @@ fun ConsoleScreen(
     nanoState: NanoModelState,
     sttState: SttUiState,
     vadTelemetry: VadTelemetry,
+    bargeInTelemetry: BargeInTelemetry = BargeInTelemetry(),
     serverState: ServerState,
     bleState: BleUiState,
     displayFrame: EspDisplayFrame,
@@ -481,6 +484,7 @@ fun ConsoleScreen(
             item(key = "vad_strip") {
                 ExpressiveVadCard(
                     telemetry = vadTelemetry,
+                    bargeIn = bargeInTelemetry,
                     onToggle = {
                         val granted = ContextCompat.checkSelfPermission(
                             context,
@@ -1132,6 +1136,7 @@ private fun ToolTraceRow(turn: ChatTurn) {
 @Composable
 private fun ExpressiveVadCard(
     telemetry: VadTelemetry,
+    bargeIn: BargeInTelemetry = BargeInTelemetry(),
     onToggle: () -> Unit
 ) {
     val semantic = BotBridgeThemeTokens.semantic
@@ -1242,6 +1247,51 @@ private fun ExpressiveVadCard(
                         .clip(PillShape)
                         .background(semantic.amber)
                 )
+            }
+        }
+
+        if (bargeIn.state != BargeInState.OFF) {
+            val (bColor, bBg) = when (bargeIn.state) {
+                BargeInState.DUCKED -> semantic.amber to semantic.amberContainer
+                BargeInState.ARMED -> semantic.green to semantic.greenContainer
+                BargeInState.INTERRUPTED -> semantic.blue to semantic.blueContainer
+                else -> MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceContainerHigh
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ExpressivePillBadge(
+                    text = "BARGE-IN • ${bargeIn.state.label}",
+                    containerColor = bBg,
+                    contentColor = bColor,
+                    dotColor = bColor
+                )
+                if (bargeIn.aecActive) {
+                    ExpressivePillBadge(
+                        text = "AEC",
+                        containerColor = semantic.greenContainer,
+                        contentColor = semantic.green
+                    )
+                }
+                if (bargeIn.voskGrammarActive) {
+                    ExpressivePillBadge(
+                        text = "KWS",
+                        containerColor = semantic.blueContainer,
+                        contentColor = semantic.blue
+                    )
+                }
+                bargeIn.lastMatchedKeyword?.let { kw ->
+                    Text(
+                        text = "last: \"$kw\"",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

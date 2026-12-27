@@ -56,6 +56,7 @@ class EspBridgeForegroundService : Service() {
         const val ACTION_BLE_AUTO_RECONNECT = "com.example.action.BLE_AUTO_RECONNECT"
         const val ACTION_BLE_CLEAR_LOGS = "com.example.action.BLE_CLEAR_LOGS"
         const val ACTION_BLE_REFRESH = "com.example.action.BLE_REFRESH"
+        const val ACTION_BLE_STOP_AUDIO = "com.example.action.BLE_STOP_AUDIO"
         const val ACTION_CLEAR_TIMERS = "com.example.action.CLEAR_TIMERS"
 
         const val EXTRA_PORT = "extra_port"
@@ -150,6 +151,12 @@ class EspBridgeForegroundService : Service() {
         fun bleRefreshStatus(context: Context) {
             sendSimpleAction(context, Intent(context, EspBridgeForegroundService::class.java).apply {
                 action = ACTION_BLE_REFRESH
+            })
+        }
+
+        fun bleSendStopAudio(context: Context) {
+            sendSimpleAction(context, Intent(context, EspBridgeForegroundService::class.java).apply {
+                action = ACTION_BLE_STOP_AUDIO
             })
         }
 
@@ -301,6 +308,11 @@ class EspBridgeForegroundService : Service() {
 
             ACTION_BLE_REFRESH -> {
                 ble.refreshAdapterStatus()
+                return START_STICKY
+            }
+
+            ACTION_BLE_STOP_AUDIO -> {
+                serviceScope.launch { ble.sendStopAudioCommand() }
                 return START_STICKY
             }
 

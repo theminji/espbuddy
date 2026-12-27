@@ -54,6 +54,17 @@ class SettingsStore(private val context: Context) {
         val API_AUTH_TOKEN = stringPreferencesKey("api_auth_token")
         val BLE_AUDIO_DOWNLINK = booleanPreferencesKey("ble_audio_downlink")
         val USE_ALARM_CLOCK = booleanPreferencesKey("use_alarm_clock_for_timers")
+        val BARGE_IN_ENABLED = booleanPreferencesKey("barge_in_enabled")
+        val BARGE_IN_AEC_NS = booleanPreferencesKey("barge_in_aec_ns")
+        val BARGE_IN_DUCK_VOLUME = floatPreferencesKey("barge_in_duck_volume")
+        val BARGE_IN_MARGIN_DB = floatPreferencesKey("barge_in_margin_db")
+        val BARGE_IN_ONSET_MS = intPreferencesKey("barge_in_onset_ms")
+        val BARGE_IN_CONFIRM_MS = intPreferencesKey("barge_in_confirm_ms")
+        val BARGE_IN_REQUIRE_KEYWORD = booleanPreferencesKey("barge_in_require_keyword")
+        val BARGE_IN_KEYWORDS = stringPreferencesKey("barge_in_keywords")
+        val BARGE_IN_WAKE_PHRASE = stringPreferencesKey("barge_in_wake_phrase")
+        val BARGE_IN_ALLOW_NO_VOSK = booleanPreferencesKey("barge_in_allow_no_vosk")
+        val BARGE_IN_AUTO_RESUME = booleanPreferencesKey("barge_in_auto_resume")
     }
 
     val settingsFlow: Flow<BotSettings> = context.botBridgeDataStore.data.map { prefs ->
@@ -104,7 +115,20 @@ class SettingsStore(private val context: Context) {
             bleLastDeviceName = prefs[Keys.BLE_LAST_NAME].orEmpty(),
             apiAuthToken = prefs[Keys.API_AUTH_TOKEN].orEmpty(),
             bleStreamAudioDownlink = prefs[Keys.BLE_AUDIO_DOWNLINK] ?: false,
-            useAlarmClockForTimers = prefs[Keys.USE_ALARM_CLOCK] ?: false
+            useAlarmClockForTimers = prefs[Keys.USE_ALARM_CLOCK] ?: false,
+            bargeInConfig = com.example.audio.BargeInConfig(
+                enabled = prefs[Keys.BARGE_IN_ENABLED] ?: false,
+                useAecAndNs = prefs[Keys.BARGE_IN_AEC_NS] ?: true,
+                duckVolume = prefs[Keys.BARGE_IN_DUCK_VOLUME] ?: 0.20f,
+                marginDb = prefs[Keys.BARGE_IN_MARGIN_DB] ?: 11.0f,
+                onsetMs = prefs[Keys.BARGE_IN_ONSET_MS] ?: 280,
+                confirmTimeoutMs = (prefs[Keys.BARGE_IN_CONFIRM_MS] ?: 1600).toLong(),
+                requireKeyword = prefs[Keys.BARGE_IN_REQUIRE_KEYWORD] ?: true,
+                stopKeywords = prefs[Keys.BARGE_IN_KEYWORDS] ?: com.example.audio.BargeInConfig.DEFAULT_STOP_KEYWORDS,
+                wakePhrase = prefs[Keys.BARGE_IN_WAKE_PHRASE].orEmpty(),
+                allowVoiceCancelWithoutVosk = prefs[Keys.BARGE_IN_ALLOW_NO_VOSK] ?: false,
+                autoResumeListeningAfterInterrupt = prefs[Keys.BARGE_IN_AUTO_RESUME] ?: true
+            )
         )
     }
 
@@ -254,5 +278,21 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateUseAlarmClockForTimers(enabled: Boolean) {
         context.botBridgeDataStore.edit { it[Keys.USE_ALARM_CLOCK] = enabled }
+    }
+
+    suspend fun updateBargeInConfig(config: com.example.audio.BargeInConfig) {
+        context.botBridgeDataStore.edit { prefs ->
+            prefs[Keys.BARGE_IN_ENABLED] = config.enabled
+            prefs[Keys.BARGE_IN_AEC_NS] = config.useAecAndNs
+            prefs[Keys.BARGE_IN_DUCK_VOLUME] = config.duckVolume.coerceIn(0.05f, 0.5f)
+            prefs[Keys.BARGE_IN_MARGIN_DB] = config.marginDb.coerceIn(6f, 22f)
+            prefs[Keys.BARGE_IN_ONSET_MS] = config.onsetMs.coerceIn(150, 600)
+            prefs[Keys.BARGE_IN_CONFIRM_MS] = config.confirmTimeoutMs.toInt().coerceIn(800, 3500)
+            prefs[Keys.BARGE_IN_REQUIRE_KEYWORD] = config.requireKeyword
+            prefs[Keys.BARGE_IN_KEYWORDS] = config.stopKeywords
+            prefs[Keys.BARGE_IN_WAKE_PHRASE] = config.wakePhrase
+            prefs[Keys.BARGE_IN_ALLOW_NO_VOSK] = config.allowVoiceCancelWithoutVosk
+            prefs[Keys.BARGE_IN_AUTO_RESUME] = config.autoResumeListeningAfterInterrupt
+        }
     }
 }
