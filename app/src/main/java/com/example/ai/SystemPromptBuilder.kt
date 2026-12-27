@@ -5,8 +5,8 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Dynamically appends live local date, time, timezone, and a compact tool-calling guide
- * to EVERY system prompt (including previously saved custom presets).
+ * Dynamically appends live local date, time, timezone, and the structured multi-turn tool-calling
+ * protocol to EVERY system prompt (including previously saved custom presets).
  */
 object SystemPromptBuilder {
 
@@ -30,22 +30,29 @@ object SystemPromptBuilder {
         }
     }
 
-    fun compactToolInstructions(): String = """
-        [Tools]
-        If you need live info, reply ONLY with one line:
-        TOOL: weather <city>
-        TOOL: time
-        TOOL: battery
-        TOOL: calc <expression>
-        TOOL: coin
-        TOOL: dice <sides>
-        TOOL: timer <seconds> <label>
-    """.trimIndent()
+    fun structuredToolInstructions(): String = buildString {
+        appendLine("[Agent Tools]")
+        appendLine("You can call tools in multiple steps before giving your final spoken reply.")
+        appendLine("To call a tool, respond ONLY with one JSON object:")
+        appendLine("""{"tool":"tool_name","args":{"param":"value"}}""")
+        appendLine("You will receive a [Tool Result] JSON message and may call another tool or write your final plain-text answer.")
+        appendLine("When ready to answer the user, respond in plain natural text ONLY (no JSON, no tool names, no markdown).")
+        appendLine("Available tools:")
+        append(AgentToolRegistry.compactCatalogPrompt())
+    }
+
+    fun nativeToolInstructions(): String = buildString {
+        appendLine("[Agent Instructions]")
+        appendLine("Use the provided function tools whenever you need live web data, weather, time, device status, calculations, memories, tasks, or device actions.")
+        appendLine("You may call tools sequentially across multiple turns until you have enough information.")
+        appendLine("Your final response will be spoken aloud and shown on a small ESP32 screen, so reply concisely in plain natural text without JSON or markdown.")
+    }
 
     fun buildEffectivePrompt(
         basePrompt: String,
         defaultCity: String = "",
-        includeTools: Boolean = true
+        includeTools: Boolean = true,
+        nativeTools: Boolean = false
     ): String {
         return buildString {
             append(basePrompt.trim())
@@ -53,7 +60,7 @@ object SystemPromptBuilder {
             append(liveContextBlock(defaultCity))
             if (includeTools) {
                 append("\n\n")
-                append(compactToolInstructions())
+                append(if (nativeTools) nativeToolInstructions() else structuredToolInstructions())
             }
         }
     }

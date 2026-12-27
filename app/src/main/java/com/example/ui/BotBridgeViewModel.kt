@@ -6,10 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AgentOrchestrator
 import com.example.ai.GeminiNanoEngine
-import com.example.ai.RobotToolCall
-import com.example.ai.RobotTools
-import com.example.ai.SystemPromptBuilder
 import com.example.audio.OnnxModelManager
 import com.example.audio.RobotDspProcessor
 import com.example.audio.RobotTtsEngine
@@ -20,10 +18,15 @@ import com.example.audio.SynthesisResult
 import com.example.audio.VadConfig
 import com.example.audio.VadMicMonitor
 import com.example.audio.VadTelemetry
+import com.example.audio.VoskModelState
 import com.example.ble.BleUiState
+import com.example.data.ActiveTimer
+import com.example.data.AgentMemoryEntry
+import com.example.data.AgentTask
 import com.example.data.ApiLogEntry
 import com.example.data.BotSettings
 import com.example.data.ChatTurn
+import com.example.data.ConversationThreadMeta
 import com.example.data.DisplayStyle
 import com.example.data.DspParams
 import com.example.data.EspDisplayFrame
@@ -49,6 +52,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 import java.io.OutputStreamWriter
@@ -111,11 +116,25 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     val displayFrame: StateFlow<EspDisplayFrame> = BridgeStateHolder.displayFrame
     val apiLogs: StateFlow<List<ApiLogEntry>> = BridgeStateHolder.apiLogs
 
-    private val _turns = MutableStateFlow<List<ChatTurn>>(emptyList())
-    val turns: StateFlow<List<ChatTurn>> = _turns.asStateFlow()
+    private val voskEngine = BridgeStateHolder.getVoskEngine(application)
+    val voskState: StateFlow<VoskModelState> = voskEngine.state
+
+    val turns: StateFlow<List<ChatTurn>> = BridgeStateHolder.conversationTurns
+    val threads: StateFlow<List<ConversationThreadMeta>> = BridgeStateHolder.threads
+    val activeThreadId: StateFlow<String> = BridgeStateHolder.activeThreadId
+    val contextTokensUsed: StateFlow<Int> = BridgeStateHolder.contextTokensUsed
+    val agentMemories: StateFlow<List<AgentMemoryEntry>> = BridgeStateHolder.agentMemories
+    val agentTasks: StateFlow<List<AgentTask>> = BridgeStateHolder.agentTasks
+    val activeTimers: StateFlow<List<ActiveTimer>> = BridgeStateHolder.activeTimers
+
+    private val _nanoToolsSupported = MutableStateFlow(false)
+    val nanoToolsSupported: StateFlow<Boolean> = _nanoToolsSupported.asStateFlow()
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _activeToolLabel = MutableStateFlow<String?>(null)
+    val activeToolLabel: StateFlow<String?> = _activeToolLabel.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -123,11 +142,34 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _lastLoopbackResponse = MutableStateFlow<String?>(null)
     val lastLoopbackResponse: StateFlow<String?> = _lastLoopbackResponse.asStateFlow()
 
-    private var timerJob: Job? = null
     private var activePipelineJob: Job? = null
     private var didCheckAutoStart = false
 
     init {
+        BridgeStateHolder.ensureStoreInitialized(application)
+        BridgeStateHolder.getTimerManager(application)
+        BridgeStateHolder.registerTimerSpeechCallback { timer ->
+            viewModelScope.launch {
+                val msg = "${timer.label} finished."
+                _toastMessage.value = msg
+                BridgeStateHolder.updateDisplayFromText(
+                    text = msg,
+                    emotion = RobotEmotion.EXCITED,
+                    style = settings.value.displayStyle,
+                    speaking = true,
+                    source = "TIMER"
+                )
+                val synth = ttsEngine.synthesize(
+                    text = msg,
+                    params = settings.value.dspParams,
+                    preprocessText = settings.value.preprocessTtsText
+                )
+                ttsEngine.playProcessedAudio(synth.audio)
+                BridgeStateHolder.updateDisplayFrame(
+                    BridgeStateHolder.displayFrame.value.copy(speaking = false)
+                )
+            }
+        }
         viewModelScope.launch {
             settingsStore.settingsFlow.collect { latest ->
                 BridgeStateHolder.latestSettings = latest
@@ -151,6 +193,11 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 BridgeStateHolder.updateServerState {
                     it.copy(nanoStatusLabel = nanoEngine.statusCodeLabel(state))
                 }
+                if (state is NanoModelState.Available) {
+                    _nanoToolsSupported.value = nanoEngine.supportsFunctionCalling()
+                } else {
+                    _nanoToolsSupported.value = false
+                }
             }
         }
         viewModelScope.launch { nanoEngine.checkStatus() }
@@ -162,13 +209,150 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         _toastMessage.value = null
     }
 
+    fun clearAgentMemories() {
+        BridgeStateHolder.clearMemories(getApplication())
+        _toastMessage.value = "Cleared saved memories"
+    }
+
+    fun clearAgentTasks() {
+        BridgeStateHolder.clearTasks(getApplication())
+        _toastMessage.value = "Cleared saved tasks"
+    }
+
+    fun addMemory(key: String, value: String, category: String) {
+        val entry = AgentMemoryEntry(key = key, value = value, category = category, updatedAtMs = System.currentTimeMillis())
+        BridgeStateHolder.updateMemories(getApplication()) { list ->
+            list.filterNot { it.key.equals(key, ignoreCase = true) } + entry
+        }
+        _toastMessage.value = "Saved memory \"$key\""
+    }
+
+    fun updateMemory(oldKey: String, newKey: String, value: String, category: String) {
+        val entry = AgentMemoryEntry(key = newKey, value = value, category = category, updatedAtMs = System.currentTimeMillis())
+        BridgeStateHolder.updateMemories(getApplication()) { list ->
+            list.filterNot { it.key.equals(oldKey, ignoreCase = true) || it.key.equals(newKey, ignoreCase = true) } + entry
+        }
+        _toastMessage.value = "Updated memory \"$newKey\""
+    }
+
+    fun deleteMemory(key: String) {
+        BridgeStateHolder.updateMemories(getApplication()) { list ->
+            list.filterNot { it.key.equals(key, ignoreCase = true) }
+        }
+    }
+
+    fun addTask(title: String, due: String) {
+        val task = AgentTask(id = UUID.randomUUID().toString().take(6), title = title, due = due, done = false)
+        BridgeStateHolder.updateTasks(getApplication()) { it + task }
+        _toastMessage.value = "Added task \"$title\""
+    }
+
+    fun updateTask(id: String, title: String, due: String) {
+        BridgeStateHolder.updateTasks(getApplication()) { list ->
+            list.map { if (it.id == id) it.copy(title = title, due = due) else it }
+        }
+    }
+
+    fun toggleTaskDone(id: String) {
+        BridgeStateHolder.updateTasks(getApplication()) { list ->
+            list.map { if (it.id == id) it.copy(done = !it.done) else it }
+        }
+    }
+
+    fun deleteTask(id: String) {
+        BridgeStateHolder.updateTasks(getApplication()) { list ->
+            list.filterNot { it.id == id }
+        }
+    }
+
+    fun createNewThread(title: String? = null) {
+        activePipelineJob?.cancel()
+        activePipelineJob = null
+        mainHandler.post { sttEngine.stopListening() }
+        ttsEngine.stopPlayback()
+        _isBusy.value = false
+        _activeToolLabel.value = null
+        BridgeStateHolder.createNewThread(getApplication(), title)
+        _toastMessage.value = "Started a new chat thread"
+    }
+
+    fun switchThread(threadId: String) {
+        activePipelineJob?.cancel()
+        activePipelineJob = null
+        _isBusy.value = false
+        _activeToolLabel.value = null
+        BridgeStateHolder.switchThread(getApplication(), threadId)
+    }
+
+    fun renameThread(threadId: String, title: String) {
+        BridgeStateHolder.renameThread(getApplication(), threadId, title)
+    }
+
+    fun deleteThread(threadId: String) {
+        BridgeStateHolder.deleteThread(getApplication(), threadId)
+    }
+
+    fun exportActiveThread(markdown: Boolean): Pair<String, String> {
+        return BridgeStateHolder.exportActiveThread(getApplication(), markdown)
+    }
+
+    fun cancelTimer(timerId: String) {
+        BridgeStateHolder.cancelTimer(getApplication(), timerId)
+    }
+
+    fun clearAllTimers() {
+        BridgeStateHolder.clearAllTimers(getApplication())
+    }
+
+    fun downloadVoskModel() {
+        viewModelScope.launch {
+            val res = voskEngine.downloadDefaultModel()
+            _toastMessage.value = if (res.isSuccess) {
+                "Offline Vosk EN model ready"
+            } else {
+                "Download failed: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    fun importVoskModelZip(uri: Uri) {
+        viewModelScope.launch {
+            val res = voskEngine.importFromZipUri(uri)
+            _toastMessage.value = if (res.isSuccess) {
+                "Imported offline Vosk model"
+            } else {
+                "Import failed: ${res.exceptionOrNull()?.localizedMessage}"
+            }
+        }
+    }
+
+    fun deleteVoskModel() {
+        viewModelScope.launch {
+            voskEngine.deleteModel()
+            _toastMessage.value = "Removed offline Vosk model"
+        }
+    }
+
+    fun updateApiAuthToken(token: String) {
+        viewModelScope.launch { settingsStore.updateApiAuthToken(token) }
+    }
+
+    fun updateBleStreamAudioDownlink(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.updateBleStreamAudioDownlink(enabled) }
+    }
+
+    fun updateUseAlarmClockForTimers(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.updateUseAlarmClockForTimers(enabled) }
+    }
+
     fun startNewChat() {
         activePipelineJob?.cancel()
         activePipelineJob = null
         mainHandler.post { sttEngine.stopListening() }
         ttsEngine.stopPlayback()
         _isBusy.value = false
-        _turns.value = emptyList()
+        _activeToolLabel.value = null
+        BridgeStateHolder.clearConversation(getApplication())
         BridgeStateHolder.updateDisplayFromText(
             text = "Ready. Waiting for input.",
             emotion = RobotEmotion.IDLE,
@@ -247,6 +431,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         activePipelineJob?.cancel()
         activePipelineJob = viewModelScope.launch {
             _isBusy.value = true
+            _activeToolLabel.value = null
             val turnStartedAt = System.currentTimeMillis()
             val currentSettings = settings.value
             val userTurn = ChatTurn(
@@ -256,10 +441,10 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 emotion = RobotEmotion.CURIOUS,
                 source = source
             )
-            _turns.update { it + userTurn }
+            BridgeStateHolder.appendConversationTurn(getApplication(), userTurn)
 
             BridgeStateHolder.updateDisplayFromText(
-                text = "Processing...",
+                text = "Thinking...",
                 emotion = RobotEmotion.THINKING,
                 style = currentSettings.displayStyle,
                 source = source
@@ -270,18 +455,12 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
             var finalReply = ""
             var usedDirectTts = false
             var toolUsed: String? = null
+            var toolMode = "none"
+            var toolCalls: List<com.example.data.ToolCallRecord> = emptyList()
             var engineLabel = "Robot DSP 16kHz"
 
             val activeOnnxLabel = importedModels.value
                 .firstOrNull { it.id == currentSettings.activeOnnxModelId }?.fileName
-
-            val effectivePrompt = SystemPromptBuilder.buildEffectivePrompt(
-                basePrompt = currentSettings.robotPersona,
-                defaultCity = currentSettings.defaultCity,
-                includeTools = currentSettings.toolsEnabled
-            )
-
-            val directTool = if (currentSettings.toolsEnabled) RobotTools.detectDirectTool(text) else null
 
             // Double-buffered streaming pipeline:
             // textChannel (clauses) -> synthJob (TTS + DSP) -> audioChannel -> playJob (open AudioTrack)
@@ -372,79 +551,56 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                     }
 
                     try {
-                        if (directTool != null) {
-                            val t0 = System.currentTimeMillis()
-                            val result = RobotTools.execute(getApplication(), directTool, currentSettings.defaultCity)
-                            llmMs = System.currentTimeMillis() - t0
-                            toolUsed = result.toolName
-                            finalReply = result.spokenReply
-                            if (result.timerSeconds != null) {
-                                scheduleTimer(result.timerSeconds, result.timerLabel ?: "Timer")
-                            }
-                            SentenceStreamChunker.splitComplete(finalReply).forEach { textChannel.send(it) }
-                        } else if (nanoState.value is NanoModelState.Available) {
-                            val l0 = System.currentTimeMillis()
-                            val chunker = SentenceStreamChunker()
-                            var streamedAnyClause = false
-                            _turns.update {
-                                it + ChatTurn(
-                                    id = botTurnId,
-                                    role = ChatTurn.Role.ROBOT,
-                                    text = "...",
+                        val chunker = SentenceStreamChunker()
+                        var streamedAnyClause = false
+                        val agentResult = AgentOrchestrator.run(
+                            appContext = getApplication(),
+                            nanoEngine = nanoEngine,
+                            settings = currentSettings,
+                            inputText = text,
+                            source = source,
+                            ttsOnly = false,
+                            saveUserTurn = false,
+                            onToolEvent = { record ->
+                                _activeToolLabel.value = "${record.toolName} (${record.durationMs}ms)"
+                                BridgeStateHolder.updateDisplayFromText(
+                                    text = "Tool: ${record.toolName}",
                                     emotion = RobotEmotion.THINKING,
+                                    style = currentSettings.displayStyle,
+                                    source = "AGENT"
+                                )
+                            },
+                            onFinalStreamChunk = { partial ->
+                                BridgeStateHolder.updateDisplayFromText(
+                                    text = partial,
+                                    emotion = RobotEmotion.fromText(partial),
+                                    style = currentSettings.displayStyle,
+                                    speaking = ttfaMs.get() > 0L,
                                     source = "NANO"
                                 )
-                            }
-                            val streamed = runCatching {
-                                nanoEngine.generateReplyStreaming(text, effectivePrompt) { partial ->
-                                    _turns.update { list ->
-                                        list.map { turn ->
-                                            if (turn.id == botTurnId) turn.copy(text = partial) else turn
-                                        }
-                                    }
-                                    BridgeStateHolder.updateDisplayFromText(
-                                        text = partial,
-                                        emotion = RobotEmotion.fromText(partial),
-                                        style = currentSettings.displayStyle,
-                                        speaking = ttfaMs.get() > 0L,
-                                        source = "NANO"
-                                    )
-                                    val readyClauses = chunker.push(partial)
-                                    for (clause in readyClauses) {
-                                        streamedAnyClause = true
-                                        textChannel.trySend(clause)
-                                    }
+                                val readyClauses = chunker.push(partial)
+                                for (clause in readyClauses) {
+                                    streamedAnyClause = true
+                                    textChannel.trySend(clause)
                                 }
                             }
-                            val rawModelOutput = streamed.getOrNull()?.takeIf { it.isNotBlank() }
-                            val modelTool = if (currentSettings.toolsEnabled && !streamedAnyClause && rawModelOutput != null) {
-                                RobotTools.parseToolLine(rawModelOutput)
-                            } else null
+                        )
 
-                            if (modelTool != null) {
-                                val result = RobotTools.execute(getApplication(), modelTool, currentSettings.defaultCity)
-                                toolUsed = result.toolName
-                                finalReply = result.spokenReply
-                                if (result.timerSeconds != null) {
-                                    scheduleTimer(result.timerSeconds, result.timerLabel ?: "Timer")
-                                }
-                                SentenceStreamChunker.splitComplete(finalReply).forEach { textChannel.send(it) }
-                            } else if (rawModelOutput != null) {
-                                finalReply = rawModelOutput
-                                chunker.flush()?.let { textChannel.send(it) }
-                            } else if (!streamedAnyClause) {
-                                usedDirectTts = true
-                                finalReply = text
-                                SentenceStreamChunker.splitComplete(finalReply).forEach { textChannel.send(it) }
-                            } else {
-                                chunker.flush()?.let { textChannel.send(it) }
-                                finalReply = spokenSegments.joinToString(" ").ifBlank { text }
-                            }
-                            llmMs = System.currentTimeMillis() - l0
+                        llmMs = agentResult.llmMs
+                        toolUsed = agentResult.lastToolName
+                        toolMode = agentResult.toolMode
+                        toolCalls = agentResult.toolCalls
+                        usedDirectTts = !agentResult.usedGeminiNano
+                        finalReply = if (agentResult.errorMessage != null) {
+                            agentResult.errorMessage
                         } else {
-                            usedDirectTts = true
-                            finalReply = text
+                            agentResult.finalReply.ifBlank { text }
+                        }
+
+                        if (!streamedAnyClause) {
                             SentenceStreamChunker.splitComplete(finalReply).forEach { textChannel.send(it) }
+                        } else {
+                            chunker.flush()?.let { textChannel.send(it) }
                         }
                     } finally {
                         textChannel.close()
@@ -455,6 +611,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             } finally {
                 playbackSession?.close()
+                _activeToolLabel.value = null
             }
 
             val mergedAudio = RobotDspProcessor.combineChunksToProcessedAudio(synthesizedChunks.toList())
@@ -471,13 +628,14 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 wavBytes = mergedAudio.wavBytes.size,
                 sampleRate = mergedAudio.sampleRate,
                 durationMs = mergedAudio.durationMs,
-                engineLabel = if (usedDirectTts) "Direct TTS • $engineLabel" else "Nano • $engineLabel",
+                engineLabel = if (usedDirectTts) "Direct TTS • $engineLabel" else "Agent ($toolMode) • $engineLabel",
                 toolUsed = toolUsed,
+                toolCallCount = toolCalls.size,
+                toolMode = toolMode,
                 spokenText = if (combinedSpoken.isNotEmpty() && combinedSpoken != finalReply.trim()) combinedSpoken else null,
                 ttfaMs = ttfaMs.get()
             )
 
-            val resolvedTool = toolUsed
             val finishedTurn = ChatTurn(
                 id = botTurnId,
                 role = ChatTurn.Role.ROBOT,
@@ -485,20 +643,15 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
                 emotion = emotion,
                 audioId = audioId,
                 source = when {
-                    resolvedTool != null -> "TOOL:${resolvedTool.uppercase()}"
+                    toolCalls.isNotEmpty() -> "AGENT:${toolCalls.size}T"
                     usedDirectTts -> "TTS"
                     else -> "NANO"
                 },
-                trace = trace
+                trace = trace,
+                toolCalls = toolCalls
             )
 
-            _turns.update { list ->
-                if (list.any { it.id == botTurnId }) {
-                    list.map { if (it.id == botTurnId) finishedTurn else it }
-                } else {
-                    list + finishedTurn
-                }
-            }
+            BridgeStateHolder.upsertConversationTurn(getApplication(), finishedTurn)
 
             BridgeStateHolder.updateDisplayFromText(
                 text = finalReply,
@@ -514,30 +667,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun scheduleTimer(seconds: Int, label: String) {
-        timerJob?.cancel()
-        timerJob = viewModelScope.launch {
-            delay(seconds * 1000L)
-            val msg = "$label finished."
-            _toastMessage.value = msg
-            BridgeStateHolder.updateDisplayFromText(
-                text = msg,
-                emotion = RobotEmotion.EXCITED,
-                style = settings.value.displayStyle,
-                speaking = true,
-                source = "TIMER"
-            )
-            val synth = ttsEngine.synthesize(
-                text = msg,
-                params = settings.value.dspParams,
-                preprocessText = settings.value.preprocessTtsText
-            )
-            ttsEngine.playProcessedAudio(synth.audio)
-            BridgeStateHolder.updateDisplayFrame(
-                BridgeStateHolder.displayFrame.value.copy(speaking = false)
-            )
-        }
-    }
+    // Concurrent timers are now hosted process-wide inside BridgeStateHolder.getTimerManager().
 
     fun replayAudio(audioId: String, text: String, emotion: RobotEmotion) {
         val clip = BridgeStateHolder.getAudio(audioId)
@@ -822,15 +952,22 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
+                    val token = settings.value.apiAuthToken.trim()
                     val conn = (URL("http://127.0.0.1:$port/api/chat").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         setRequestProperty("Content-Type", "application/json")
+                        if (token.isNotEmpty()) {
+                            setRequestProperty("Authorization", "Bearer $token")
+                        }
                         connectTimeout = 5000
                         readTimeout = 20000
                         doOutput = true
                     }
-                    val safeText = testText.replace("\"", "\\\"")
-                    val payload = """{"text":"$safeText","tts_only":true,"include_audio_base64":false}"""
+                    val payload = buildJsonObject {
+                        put("text", testText)
+                        put("tts_only", true)
+                        put("include_audio_base64", false)
+                    }.toString()
                     OutputStreamWriter(conn.outputStream).use { it.write(payload) }
                     val code = conn.responseCode
                     val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -846,6 +983,7 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        BridgeStateHolder.registerTimerSpeechCallback(null)
         vadMonitor.stop()
         mainHandler.post { sttEngine.destroy() }
         ttsEngine.shutdown()

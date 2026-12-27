@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.botbridge.vxkprm"
     minSdk = 26
     targetSdk = 37
-    versionCode = 3
-    versionName = "3.0"
+    versionCode = 4
+    versionName = "4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -124,8 +124,10 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.mlkit.genai.prompt)
+  implementation(libs.mlkit.genai.schema)
   implementation(libs.nanohttpd)
   implementation(libs.onnxruntime.android)
+  implementation(libs.vosk.android)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

@@ -58,18 +58,22 @@ ESP32 Board                                    Android Phone (BotBridge)
 - **Custom presets:** Save, update, delete, and switch custom presets that bundle **both** DSP parameters and a custom system prompt (persisted locally via Jetpack DataStore).
 - **Automatic date/time context:** `SystemPromptBuilder` automatically appends the current local date, time, timezone, and default city to every system prompt—including previously saved presets—before each LLM call.
 
-### 4. Tiny-LLM Friendly Tool Calls (`RobotTools`)
-Works both via fast deterministic intent matching and compact single-line `TOOL: <cmd> <arg>` model output:
+### 4. Multi-Turn AI Agent & Tool Suite (`AgentOrchestrator` + `AgentToolRegistry`)
+BotBridge runs a **multi-turn tool-calling agent** (up to 5 tool iterations per prompt) with **zero regex-only routing**:
+- **Native ML Kit Function Calling** (`Feature.FUNCTION_CALLING` + `FunctionDeclaration` + `FunctionCallPart` / `FunctionResponsePart`) when supported by the device's AICore runtime.
+- **Structured Multi-Turn JSON Tool Loop** (`{"tool":"...","args":{...}}`) when Gemini Nano is available without native function calling.
+- **Full conversation persistence:** Every `TOOL_CALL` and `TOOL_RESULT` (arguments, JSON result, latency, success) is saved in `agent_conversation.json` and visible as collapsible rows in the Console.
+- **Clean ESP32 output:** Only the final plain-text natural response is spoken/displayed on the ESP32 over HTTP or BLE.
 
-| Tool | Example Command | Notes |
-| --- | --- | --- |
-| Weather | `TOOL: weather Seattle` | Live forecast via **Open-Meteo** (no API key required); falls back to configured default city |
-| Time / Date | `TOOL: time` | Phone local date & time |
-| Battery | `TOOL: battery` | Real phone battery percentage & charging status |
-| Calculator | `TOOL: calc (12 + 8) * 3` | Safe recursive-descent arithmetic evaluator (`+ - * / ^ ()`) |
-| Coin Flip | `TOOL: coin` | Random heads / tails |
-| Dice Roll | `TOOL: dice 20` | Rolls `d2` – `d1000` (default `d6`) |
-| Timer | `TOOL: timer 90 Tea` | Countdown timer in-app (1s – 24h) with spoken completion alert |
+| Category | Tools (23 total) |
+| --- | --- |
+| **Web** | `web_search`, `fetch_webpage` (SSRF-safe HTTPS), `wikipedia_summary` |
+| **Info** | `get_weather` (Open-Meteo), `get_current_time` |
+| **Device** | `get_device_status`, `get_esp_status` |
+| **Utility** | `calculate`, `convert_units`, `flip_coin`, `roll_dice` |
+| **Memory** | `save_memory`, `recall_memory`, `list_memories`, `delete_memory`, `search_conversation` |
+| **Tasks** | `add_task`, `list_tasks`, `complete_task`, `delete_task` |
+| **Action** | `set_timer`, `open_url`, `set_clipboard` |
 
 ### 5. Hugging Face `.onnx` Model Slot
 - Import local `.onnx` files via Android Storage Access Framework (no broad storage permissions required) and validate input/output tensors with **ONNX Runtime** (`onnxruntime-android`).

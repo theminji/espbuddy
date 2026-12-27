@@ -43,7 +43,10 @@ class SentenceStreamChunker(
         if (!hasEmittedAny) {
             val upper = leading.uppercase()
             if (upper.startsWith("TOOL:") ||
-                (upper.length < 5 && "TOOL:".startsWith(upper))
+                (upper.length < 5 && "TOOL:".startsWith(upper)) ||
+                leading.startsWith("{") ||
+                leading.startsWith("```") ||
+                (leading.length < 3 && "```".startsWith(leading))
             ) {
                 return emptyList()
             }

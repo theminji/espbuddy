@@ -248,6 +248,37 @@ data class ImportedOnnxModel(
     val importedAtMs: Long
 )
 
+@Serializable
+data class ToolCallRecord(
+    val id: String,
+    val toolName: String,
+    val argumentsJson: String = "{}",
+    val resultJson: String = "{}",
+    val summary: String = "",
+    val success: Boolean = true,
+    val durationMs: Long = 0L,
+    val turnIndex: Int = 0,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class AgentMemoryEntry(
+    val key: String,
+    val value: String,
+    val category: String = "general",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class AgentTask(
+    val id: String,
+    val title: String,
+    val due: String = "",
+    val done: Boolean = false,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
 data class PipelineTrace(
     val sttMs: Long = 0,
     val llmMs: Long = 0,
@@ -258,12 +289,15 @@ data class PipelineTrace(
     val durationMs: Long = 0,
     val engineLabel: String = "Local DSP",
     val toolUsed: String? = null,
+    val toolCallCount: Int = 0,
+    val toolMode: String? = null,
     val spokenText: String? = null,
     val ttfaMs: Long = 0
 ) {
     val totalMs: Long get() = sttMs + llmMs + ttsMs + dspMs
 }
 
+@Serializable
 data class ChatTurn(
     val id: String,
     val role: Role,
@@ -272,9 +306,11 @@ data class ChatTurn(
     val audioId: String? = null,
     val source: String = "UI",
     val trace: PipelineTrace? = null,
+    val toolCall: ToolCallRecord? = null,
+    val toolCalls: List<ToolCallRecord> = emptyList(),
     val timestampMs: Long = System.currentTimeMillis()
 ) {
-    enum class Role { USER, ROBOT, SYSTEM }
+    enum class Role { USER, ROBOT, SYSTEM, TOOL_CALL, TOOL_RESULT }
 }
 
 data class EspDisplayFrame(
@@ -289,6 +325,26 @@ data class EspDisplayFrame(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+@Serializable
+data class ConversationThreadMeta(
+    val id: String,
+    val title: String,
+    val turnCount: Int = 0,
+    val toolCallCount: Int = 0,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class ActiveTimer(
+    val id: String,
+    val label: String,
+    val totalSeconds: Int,
+    val remainingSeconds: Int,
+    val fireAtMs: Long,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
 data class ApiLogEntry(
     val id: String,
     val method: String,
@@ -331,7 +387,10 @@ data class BotSettings(
     val autoStartServer: Boolean = false,
     val bleAutoReconnect: Boolean = true,
     val bleLastDeviceAddress: String = "",
-    val bleLastDeviceName: String = ""
+    val bleLastDeviceName: String = "",
+    val apiAuthToken: String = "",
+    val bleStreamAudioDownlink: Boolean = false,
+    val useAlarmClockForTimers: Boolean = false
 ) {
     val allPresets: List<SavedVoicePreset>
         get() = BUILT_IN_PRESETS + customPresets

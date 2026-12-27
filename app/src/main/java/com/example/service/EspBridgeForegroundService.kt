@@ -17,11 +17,17 @@ import com.example.MainActivity
 import com.example.R
 import com.example.ai.ChatPipeline
 import com.example.ai.GeminiNanoEngine
+import com.example.audio.RobotDspProcessor
 import com.example.audio.RobotTtsEngine
+import com.example.audio.VoskModelState
+import com.example.audio.VoiceActivityDetector
 import com.example.ble.BleConnectionState
 import com.example.ble.BleGattManager
 import com.example.ble.BleProtocol
+import com.example.data.ChatTurn
+import com.example.data.PipelineTrace
 import com.example.data.RobotEmotion
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,6 +56,7 @@ class EspBridgeForegroundService : Service() {
         const val ACTION_BLE_AUTO_RECONNECT = "com.example.action.BLE_AUTO_RECONNECT"
         const val ACTION_BLE_CLEAR_LOGS = "com.example.action.BLE_CLEAR_LOGS"
         const val ACTION_BLE_REFRESH = "com.example.action.BLE_REFRESH"
+        const val ACTION_CLEAR_TIMERS = "com.example.action.CLEAR_TIMERS"
 
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_KEEP_AWAKE = "extra_keep_awake"
@@ -172,14 +179,19 @@ class EspBridgeForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        BridgeStateHolder.ensureStoreInitialized(applicationContext)
         createNotificationChannel()
         val nano = GeminiNanoEngine().also { nanoEngine = it }
         ttsEngine = RobotTtsEngine(applicationContext)
         val ble = BleGattManager(
             context = applicationContext,
             scope = serviceScope,
-            onPromptReceived = ::handleBlePrompt
+            onPromptReceived = ::handleBlePrompt,
+            onBinaryReceived = ::handleBleAudioUplink
         ).also { bleManager = it }
+
+        val vosk = BridgeStateHolder.getVoskEngine(applicationContext)
+        BridgeStateHolder.getTimerManager(applicationContext)
 
         ble.setAutoReconnect(BridgeStateHolder.latestSettings.bleAutoReconnect)
         ble.updateTargetFromSettings(
@@ -191,11 +203,19 @@ class EspBridgeForegroundService : Service() {
             nano.checkStatus()
         }
         serviceScope.launch {
+            if (vosk.isInstalled()) vosk.ensureLoaded()
+        }
+        serviceScope.launch {
             ble.uiState.collect { state ->
                 BridgeStateHolder.updateBleState(state)
                 if (inForeground) {
                     updateNotification()
                 }
+            }
+        }
+        serviceScope.launch {
+            BridgeStateHolder.activeTimers.collect {
+                if (inForeground) updateNotification()
             }
         }
     }
@@ -284,6 +304,12 @@ class EspBridgeForegroundService : Service() {
                 return START_STICKY
             }
 
+            ACTION_CLEAR_TIMERS -> {
+                BridgeStateHolder.clearAllTimers(applicationContext)
+                if (inForeground) updateNotification()
+                return START_STICKY
+            }
+
             else -> {
                 val port = (intent?.getIntExtra(EXTRA_PORT, BridgeStateHolder.latestSettings.port)
                     ?: BridgeStateHolder.latestSettings.port).coerceIn(1024, 65535)
@@ -320,19 +346,41 @@ class EspBridgeForegroundService : Service() {
                 nanoEngine = nano,
                 settings = settings,
                 inputText = prompt,
-                ttsOnly = false
+                ttsOnly = false,
+                source = "ESP32-BLE"
             )
 
             val replyText = if (result.errorMessage != null) {
                 ble.addLlmLog("Fallback reply: ${result.errorMessage}")
                 "Gemini Nano unavailable"
             } else {
-                val tag = result.toolUsed?.let { "tool:$it" }
-                    ?: if (result.usedGeminiNano) "nano" else "fallback"
+                val toolTag = if (result.toolCalls.isNotEmpty()) "${result.toolCalls.size} tool(s)" else "no tools"
+                val tag = if (result.usedGeminiNano) "${result.toolMode} • $toolTag" else "fallback"
                 ble.addLlmLog("[$tag ${result.llmMs}ms] \"${result.replyText.take(60)}\"")
                 result.replyText
             }
 
+            // Save final reply in shared conversation history alongside all saved tool calls.
+            BridgeStateHolder.appendConversationTurn(
+                applicationContext,
+                ChatTurn(
+                    id = UUID.randomUUID().toString().take(8),
+                    role = ChatTurn.Role.ROBOT,
+                    text = replyText,
+                    emotion = RobotEmotion.fromText(replyText),
+                    source = "ESP32-BLE",
+                    toolCalls = result.toolCalls,
+                    trace = PipelineTrace(
+                        llmMs = result.llmMs,
+                        engineLabel = if (result.usedGeminiNano) "Agent • ${result.toolMode}" else "BLE fallback",
+                        toolUsed = result.toolUsed,
+                        toolCallCount = result.toolCalls.size,
+                        toolMode = result.toolMode
+                    )
+                )
+            )
+
+            // Only the final plain-text answer is sent over BLE RX to the ESP32.
             val oledAscii = BleProtocol.toOledAscii(replyText)
             BridgeStateHolder.updateDisplayFromText(
                 text = oledAscii,
@@ -342,17 +390,94 @@ class EspBridgeForegroundService : Service() {
                 source = "BLE"
             )
 
+            val shouldStreamDownlink = settings.bleStreamAudioDownlink
+            if (shouldStreamDownlink) {
+                val tts = ttsEngine
+                if (tts != null) {
+                    val synth = runCatching {
+                        tts.synthesize(
+                            text = replyText,
+                            params = settings.dspParams,
+                            preprocessText = settings.preprocessTtsText
+                        )
+                    }.getOrNull()
+                    if (synth != null) {
+                        val pcmBytes = stripWavHeader(synth.audio.wavBytes)
+                        if (pcmBytes.isNotEmpty()) {
+                            ble.sendAudioDownlink(pcmBytes)
+                        }
+                    }
+                }
+            }
+
             ble.sendResponseText(oledAscii)
             ble.setProcessingPrompt(false)
         }
     }
 
+    private fun handleBleAudioUplink(rawPcmBytes: ByteArray) {
+        val ble = bleManager ?: return
+        val settings = BridgeStateHolder.latestSettings
+        val vosk = BridgeStateHolder.getVoskEngine(applicationContext)
+        serviceScope.launch(Dispatchers.IO) {
+            val vadReport = VoiceActivityDetector.analyzeAudioBuffer(rawPcmBytes, settings.vadConfig)
+            if (!vadReport.speechDetected) {
+                ble.addLlmLog("BLE PCM ignored (no speech detected)")
+                return@launch
+            }
+            if (!vosk.isInstalled()) {
+                ble.addLlmLog("BLE PCM received (${rawPcmBytes.size}B) — install Vosk model in Voice Lab")
+                return@launch
+            }
+            ble.setProcessingPrompt(true, "Transcribing BLE audio...")
+            val asrRes = vosk.transcribePcmOrWav(rawPcmBytes, settings.vadConfig.sampleRate)
+            val transcript = asrRes.getOrNull()?.trim().orEmpty()
+            if (transcript.isNotEmpty()) {
+                ble.recordLastAsr(transcript)
+                handleBlePrompt(transcript)
+            } else {
+                ble.addLlmLog("BLE offline ASR returned empty transcript")
+                ble.setProcessingPrompt(false)
+            }
+        }
+    }
+
+    private fun stripWavHeader(wavBytes: ByteArray): ByteArray {
+        if (wavBytes.size <= 44) return ByteArray(0)
+        return if (wavBytes[0] == 'R'.code.toByte() && wavBytes[1] == 'I'.code.toByte()) {
+            wavBytes.copyOfRange(44, wavBytes.size)
+        } else wavBytes
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ enforces a time limit on dataSync foreground services while backgrounded.
+        // Stop ONLY the HTTP server on DATA_SYNC timeout so BLE (connectedDevice) + timers stay alive!
+        val isDataSyncTimeout = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            (fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0
+        val isConnectedDeviceTimeout = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            (fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) != 0
+
+        if (isDataSyncTimeout && !isConnectedDeviceTimeout) {
+            BridgeStateHolder.updateServerState {
+                it.copy(lastError = "Android paused HTTP dataSync (time limit). BLE stays active — tap Start Server to resume HTTP.")
+            }
+            stopHttpServerOnly()
+            if (isBleActive()) {
+                ensureForeground(wantConnectedDevice = true, wantDataSync = false)
+                updateNotification()
+            } else {
+                maybeStopSelf()
+            }
+            return
+        }
+
         BridgeStateHolder.updateServerState {
-            it.copy(lastError = "Android paused the background service (time limit reached). Tap Start server to resume.")
+            it.copy(lastError = "Android paused background service (time limit reached). Tap Start to resume.")
         }
         stopHttpServerOnly()
+        if (isBleActive()) {
+            bleManager?.disconnect()
+        }
         maybeStopSelf()
     }
 
@@ -541,16 +666,27 @@ class EspBridgeForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val clearTimersIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, EspBridgeForegroundService::class.java).apply { action = ACTION_CLEAR_TIMERS },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
         val srv = BridgeStateHolder.serverState.value
         val ble = bleManager?.uiState?.value
+        val voskReady = BridgeStateHolder.getVoskEngine(applicationContext).state.value is VoskModelState.Ready
+        val timersCount = BridgeStateHolder.activeTimers.value.size
         val parts = buildList {
             if (server != null) add("HTTP :${srv.port}")
             if (ble != null && isBleActive()) {
                 val dev = ble.targetDeviceName ?: BleProtocol.DEVICE_NAME
                 add("BLE: ${ble.connectionState.label} ($dev)")
             }
+            if (voskReady) add("Vosk")
+            if (timersCount > 0) add("$timersCount timer${if (timersCount == 1) "" else "s"}")
         }
-        val contentText = parts.joinToString("  •  ").ifBlank { "BotBridge background service active" }
+        val contentText = parts.joinToString("  •  ").ifBlank { getString(R.string.notification_idle_body) }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -563,7 +699,10 @@ class EspBridgeForegroundService : Service() {
             builder.addAction(0, getString(R.string.action_stop_server), stopHttpIntent)
         }
         if (ble != null && isBleActive()) {
-            builder.addAction(0, "Disconnect BLE", stopBleIntent)
+            builder.addAction(0, getString(R.string.action_disconnect_ble), stopBleIntent)
+        }
+        if (timersCount > 0) {
+            builder.addAction(0, getString(R.string.action_clear_timers), clearTimersIntent)
         }
         return builder.build()
     }

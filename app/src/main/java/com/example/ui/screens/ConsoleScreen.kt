@@ -5,8 +5,12 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -26,26 +30,35 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -59,6 +72,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -73,20 +87,28 @@ import com.example.audio.VadState
 import com.example.audio.VadTelemetry
 import com.example.ble.BleConnectionState
 import com.example.ble.BleUiState
+import com.example.ai.AgentOrchestrator
+import com.example.data.ActiveTimer
 import com.example.data.BotSettings
 import com.example.data.ChatTurn
+import com.example.data.ConversationThreadMeta
 import com.example.data.DisplayStyle
 import com.example.data.EspDisplayFrame
 import com.example.data.NanoModelState
 import com.example.data.RobotEmotion
 import com.example.data.SavedVoicePreset
 import com.example.data.ServerState
+import com.example.service.TimerManager
 import com.example.ui.components.EspOutputPreview
+import com.example.ui.components.ExpressiveCardShape
+import com.example.ui.components.ExpressivePillBadge
+import com.example.ui.components.ExpressiveSectionCard
+import com.example.ui.components.PillShape
+import com.example.ui.components.ScallopIconBadge
+import com.example.ui.components.ThreadsAndExportSheet
+import com.example.ui.theme.BotBridgeThemeTokens
 import com.example.ui.theme.JetBrainsMonoFontFamily
-import com.example.ui.theme.SignalAmber
-import com.example.ui.theme.SignalBlue
-import com.example.ui.theme.SignalGreen
-import com.example.ui.theme.StatusError
+import com.example.ui.theme.M3EMotion
 
 @Composable
 fun ConsoleScreen(
@@ -98,10 +120,23 @@ fun ConsoleScreen(
     bleState: BleUiState,
     displayFrame: EspDisplayFrame,
     turns: List<ChatTurn>,
+    threads: List<ConversationThreadMeta> = emptyList(),
+    activeThreadId: String = "default",
+    contextTokensUsed: Int = 0,
+    activeTimers: List<ActiveTimer> = emptyList(),
     isBusy: Boolean,
     isSpeaking: Boolean,
     playbackLevel: Float,
+    nanoToolsSupported: Boolean = false,
+    activeToolLabel: String? = null,
     onNewChat: () -> Unit,
+    onCreateThread: (String?) -> Unit = { onNewChat() },
+    onSelectThread: (String) -> Unit = {},
+    onRenameThread: (String, String) -> Unit = { _, _ -> },
+    onDeleteThread: (String) -> Unit = {},
+    onExportThread: (Boolean) -> Pair<String, String> = { "Chat" to "" },
+    onCancelTimer: (String) -> Unit = {},
+    onNotice: (String) -> Unit = {},
     onSendMessage: (String) -> Unit,
     onToggleMic: () -> Unit,
     onToggleVad: () -> Unit,
@@ -116,10 +151,27 @@ fun ConsoleScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val semantic = BotBridgeThemeTokens.semantic
     var draftText by rememberSaveable { mutableStateOf("") }
     var micPermissionMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingPermissionAction by rememberSaveable { mutableStateOf("mic") }
+    var showThreadsSheet by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    if (showThreadsSheet) {
+        ThreadsAndExportSheet(
+            threads = threads,
+            activeThreadId = activeThreadId,
+            contextTokensUsed = contextTokensUsed,
+            onDismiss = { showThreadsSheet = false },
+            onCreateThread = onCreateThread,
+            onSelectThread = onSelectThread,
+            onRenameThread = onRenameThread,
+            onDeleteThread = onDeleteThread,
+            onExportThread = onExportThread,
+            onNotice = onNotice
+        )
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -147,97 +199,130 @@ fun ConsoleScreen(
             .widthIn(max = 720.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Minimal top toolbar with New Chat + API status pill
+        // Bold Material 3 Expressive header with pill connectivity indicators & New chat
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "BotBridge",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onBackground
-            )
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = stringResource(R.string.label_console_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+            }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val bleColor = when (bleState.connectionState) {
-                    BleConnectionState.READY -> SignalGreen
+                    BleConnectionState.READY -> semantic.green
                     BleConnectionState.SCANNING,
                     BleConnectionState.CONNECTING,
                     BleConnectionState.DISCOVERING,
                     BleConnectionState.SUBSCRIBING,
-                    BleConnectionState.WAITING_RECONNECT -> SignalBlue
-                    BleConnectionState.ERROR -> StatusError
+                    BleConnectionState.WAITING_RECONNECT -> semantic.blue
+                    BleConnectionState.ERROR -> semantic.danger
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val bleBg = when (bleState.connectionState) {
+                    BleConnectionState.READY -> semantic.greenContainer
+                    BleConnectionState.ERROR -> MaterialTheme.colorScheme.errorContainer
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
                 }
                 Surface(
                     onClick = onOpenBleTab,
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier
-                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
-                        .testTag("ble_status_pill")
+                    shape = PillShape,
+                    color = bleBg,
+                    modifier = Modifier.testTag("ble_status_pill")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
+                                .size(7.dp)
+                                .clip(PillShape)
                                 .background(bleColor)
                         )
+                        val blePillLabel = when (bleState.connectionState) {
+                            BleConnectionState.READY -> "BLE ON"
+                            BleConnectionState.SCANNING,
+                            BleConnectionState.CONNECTING,
+                            BleConnectionState.DISCOVERING,
+                            BleConnectionState.SUBSCRIBING,
+                            BleConnectionState.WAITING_RECONNECT -> "BLE..."
+                            BleConnectionState.ERROR -> "BLE ERR"
+                            else -> "BLE OFF"
+                        }
                         Text(
-                            text = if (bleState.connectionState == BleConnectionState.READY) "BLE ON" else "BLE",
+                            text = blePillLabel,
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
                             color = bleColor
                         )
                     }
                 }
 
+                val apiColor = if (serverState.isRunning) semantic.green else MaterialTheme.colorScheme.onSurfaceVariant
+                val apiBg = if (serverState.isRunning) semantic.greenContainer else MaterialTheme.colorScheme.surfaceContainerHigh
                 Surface(
                     onClick = onOpenApiTab,
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier
-                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
-                        .testTag("api_status_pill")
+                    shape = PillShape,
+                    color = apiBg,
+                    modifier = Modifier.testTag("api_status_pill")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (serverState.isRunning) SignalGreen else MaterialTheme.colorScheme.onSurfaceVariant)
+                                .size(7.dp)
+                                .clip(PillShape)
+                                .background(apiColor)
                         )
                         Text(
                             text = if (serverState.isRunning) ":${serverState.port}" else "HTTP",
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (serverState.isRunning) SignalGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                            fontWeight = FontWeight.Bold,
+                            color = apiColor
                         )
                     }
                 }
 
-                OutlinedButton(
+                IconButton(
+                    onClick = { showThreadsSheet = true },
+                    modifier = Modifier.testTag("threads_sheet_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Forum,
+                        contentDescription = stringResource(R.string.cd_threads_button),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                FilledTonalButton(
                     onClick = {
                         draftText = ""
                         onNewChat()
                     },
-                    shape = RoundedCornerShape(6.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    shape = PillShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
                     modifier = Modifier
                         .height(48.dp)
                         .testTag("new_chat_button")
@@ -245,57 +330,59 @@ fun ConsoleScreen(
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("New chat", style = MaterialTheme.typography.labelLarge)
+                    Text(stringResource(R.string.action_new_chat), style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
-
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item(key = "esp_output") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     EspOutputPreview(
                         frame = displayFrame,
                         displayStyle = settings.displayStyle,
                         audioLevel = activeAudioLevel
                     )
 
-                    // Compact display wrap width selector + Nano status strip
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         DisplayStyle.entries.forEach { style ->
+                            val selected = settings.displayStyle == style
                             FilterChip(
-                                selected = settings.displayStyle == style,
+                                selected = selected,
                                 onClick = { onSelectDisplayStyle(style) },
                                 label = {
                                     Text(
                                         text = style.label,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        style = MaterialTheme.typography.labelSmall
+                                        style = MaterialTheme.typography.labelLarge
                                     )
                                 },
-                                shape = RoundedCornerShape(6.dp),
+                                shape = PillShape,
+                                border = null,
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onBackground
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onTertiaryContainer
                                 ),
-                                modifier = Modifier.testTag("display_chip_${style.name.lowercase()}")
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("display_chip_${style.name.lowercase()}")
                             )
                         }
                     }
@@ -303,15 +390,96 @@ fun ConsoleScreen(
             }
 
             item(key = "nano_strip") {
-                CompactNanoStatusBar(
+                ExpressiveNanoStatusCard(
                     state = nanoState,
+                    nanoToolsSupported = nanoToolsSupported,
                     onCheck = onCheckNano,
                     onDownload = onDownloadNano
                 )
             }
 
+            if (activeTimers.isNotEmpty()) {
+                item(key = "active_timers_strip") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        activeTimers.forEach { timer ->
+                            Surface(
+                                shape = PillShape,
+                                color = semantic.amberContainer,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Timer,
+                                        contentDescription = null,
+                                        tint = semantic.amber,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "${timer.label} ${TimerManager.formatDuration(timer.remainingSeconds)}",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = semantic.amber
+                                    )
+                                    IconButton(
+                                        onClick = { onCancelTimer(timer.id) },
+                                        modifier = Modifier.testTag("cancel_timer_${timer.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Cancel timer",
+                                            tint = semantic.amber,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (turns.isNotEmpty()) {
+                item(key = "context_budget_chip") {
+                    val budget = AgentOrchestrator.ESTIMATED_BUDGET_TOKENS
+                    val ratio = (contextTokensUsed.toFloat() / budget.toFloat()).coerceIn(0f, 1f)
+                    val chipColor = if (ratio >= 0.8f) semantic.amber else MaterialTheme.colorScheme.onSurfaceVariant
+                    val chipBg = if (ratio >= 0.8f) semantic.amberContainer else MaterialTheme.colorScheme.surfaceContainerLow
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val activeTitle = threads.firstOrNull { it.id == activeThreadId }?.title ?: "Desk Chat"
+                        Text(
+                            text = activeTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        ExpressivePillBadge(
+                            text = "~${contextTokensUsed}/${budget} TOK",
+                            containerColor = chipBg,
+                            contentColor = chipColor
+                        )
+                    }
+                }
+            }
+
             item(key = "vad_strip") {
-                CompactVadStrip(
+                ExpressiveVadCard(
                     telemetry = vadTelemetry,
                     onToggle = {
                         val granted = ContextCompat.checkSelfPermission(
@@ -334,25 +502,31 @@ fun ConsoleScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     settings.allPresets.forEach { preset ->
+                        val selected = settings.selectedPresetId == preset.id
                         FilterChip(
-                            selected = settings.selectedPresetId == preset.id,
+                            selected = selected,
                             onClick = { onSelectPreset(preset) },
                             label = {
                                 Text(
                                     text = if (preset.isBuiltIn) preset.name else "${preset.name} *",
-                                    style = MaterialTheme.typography.labelMedium
+                                    style = MaterialTheme.typography.labelLarge
                                 )
                             },
-                            shape = RoundedCornerShape(6.dp),
+                            shape = PillShape,
+                            border = null,
                             colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 selectedContainerColor = MaterialTheme.colorScheme.primary,
                                 selectedLabelColor = MaterialTheme.colorScheme.onPrimary
                             ),
-                            modifier = Modifier.testTag("preset_chip_${preset.id}")
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("preset_chip_${preset.id}")
                         )
                     }
                 }
@@ -360,218 +534,277 @@ fun ConsoleScreen(
 
             if (turns.isEmpty()) {
                 item(key = "empty_chat") {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+                    ExpressiveSectionCard(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        contentPadding = 20.dp,
+                        spacing = 10.dp
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "New session",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                            ScallopIconBadge(
+                                icon = Icons.Rounded.SmartToy,
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                iconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                size = 48.dp,
+                                iconSize = 24.dp,
+                                lobes = 8
+                            )
+                            Column {
+                                Text(
+                                    text = "Ready for a new chat",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${activePreset?.name ?: "Custom"}  •  ${"%.2f".format(settings.dspParams.pitchShift)}x  •  ${settings.dspParams.bitcrushBits}-bit",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Text(
+                            text = settings.robotPersona,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                items(items = turns, key = { it.id }) { turn ->
+                    when (turn.role) {
+                        ChatTurn.Role.TOOL_CALL, ChatTurn.Role.TOOL_RESULT -> ToolTraceRow(turn = turn)
+                        else -> ChatTurnRow(
+                            turn = turn,
+                            onReplay = {
+                                turn.audioId?.let { id -> onReplayAudio(id, turn.text, turn.emotion) }
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (activeToolLabel != null) {
+                item(key = "active_tool_strip") {
+                    Surface(
+                        shape = PillShape,
+                        color = semantic.amberContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            ScallopIconBadge(
+                                icon = Icons.Rounded.Build,
+                                containerColor = semantic.amber.copy(alpha = 0.2f),
+                                iconColor = semantic.amber,
+                                size = 32.dp,
+                                iconSize = 16.dp,
+                                lobes = 8,
+                                spinning = true
                             )
                             Text(
-                                text = "Preset: ${activePreset?.name ?: "Custom"} (${"%.2f".format(settings.dspParams.pitchShift)}x pitch, ${settings.dspParams.bitcrushBits}-bit)",
+                                text = "AGENT CALL  •  $activeToolLabel",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = SignalBlue
-                            )
-                            Text(
-                                text = settings.robotPersona,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 3,
+                                fontWeight = FontWeight.Bold,
+                                color = semantic.amber,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
-            } else {
-                items(items = turns, key = { it.id }) { turn ->
-                    ChatTurnRow(
-                        turn = turn,
-                        onReplay = {
-                            turn.audioId?.let { id -> onReplayAudio(id, turn.text, turn.emotion) }
-                        }
-                    )
-                }
             }
 
             item(key = "bottom_spacer") {
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(8.dp))
             }
         }
 
-        // Live STT or permission feedback strip
-        AnimatedVisibility(visible = sttState.isListening || sttState.lastError != null || micPermissionMessage != null) {
+        // Animated live STT / permission banner
+        AnimatedVisibility(
+            visible = sttState.isListening || sttState.lastError != null || micPermissionMessage != null,
+            enter = fadeIn(M3EMotion.effectsSpring()) + expandVertically(M3EMotion.spatialSpring()),
+            exit = fadeOut(M3EMotion.effectsSpring()) + shrinkVertically(M3EMotion.spatialSpring())
+        ) {
             val bannerText = when {
                 sttState.isListening && sttState.partialText.isNotBlank() -> sttState.partialText
-                sttState.isListening -> if (sttState.isOnDevice) "Listening (on-device)" else "Listening"
+                sttState.isListening -> if (sttState.isOnDevice) "Listening on-device..." else "Listening..."
                 micPermissionMessage != null -> micPermissionMessage.orEmpty()
                 else -> sttState.lastError.orEmpty()
             }
-            val bannerBg = if (sttState.isListening) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer
-            val bannerInk = if (sttState.isListening) SignalAmber else StatusError
-            Row(
+            val bannerBg = if (sttState.isListening) semantic.amberContainer else MaterialTheme.colorScheme.errorContainer
+            val bannerInk = if (sttState.isListening) semantic.amber else semantic.danger
+            Surface(
+                shape = PillShape,
+                color = bannerBg,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(bannerBg)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Mic,
-                    contentDescription = null,
-                    tint = bannerInk,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = bannerText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = bannerInk,
-                    maxLines = 2
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = null,
+                        tint = bannerInk,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = bannerText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = bannerInk,
+                        maxLines = 2
+                    )
+                }
             }
         }
 
-        // Docked flat input composer
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Expressive pill composer bar
+        Surface(
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Surface(
-                onClick = {
-                    val granted = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (granted) {
-                        micPermissionMessage = null
-                        onToggleMic()
-                    } else {
-                        pendingPermissionAction = "mic"
-                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
-                },
-                shape = RoundedCornerShape(10.dp),
-                color = if (sttState.isListening) SignalAmber else MaterialTheme.colorScheme.surfaceContainerHigh,
+            Row(
                 modifier = Modifier
-                    .size(48.dp)
-                    .border(
-                        width = 1.dp,
-                        color = if (sttState.isListening) SignalAmber else MaterialTheme.colorScheme.outline,
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                    .testTag("mic_button")
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (sttState.isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                        contentDescription = stringResource(R.string.cd_mic_button),
-                        tint = if (sttState.isListening) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            OutlinedTextField(
-                value = draftText,
-                onValueChange = { draftText = it },
-                placeholder = {
-                    Text(
-                        text = "Type message or test phrase...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(10.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (draftText.isNotBlank() && !isBusy) {
-                            onSendMessage(draftText)
-                            draftText = ""
-                        }
-                    }
-                ),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("prompt_input")
-            )
-
-            if (isSpeaking) {
+                val micBg by animateColorAsState(
+                    targetValue = if (sttState.isListening) semantic.amber else MaterialTheme.colorScheme.secondaryContainer,
+                    animationSpec = M3EMotion.effectsSpring(),
+                    label = "mic_btn_bg"
+                )
                 Surface(
-                    onClick = onStopSpeaking,
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
+                    onClick = {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            micPermissionMessage = null
+                            onToggleMic()
+                        } else {
+                            pendingPermissionAction = "mic"
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    shape = PillShape,
+                    color = micBg,
                     modifier = Modifier
-                        .size(48.dp)
-                        .testTag("stop_speaking_button")
+                        .size(50.dp)
+                        .testTag("mic_button")
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = stringResource(R.string.action_stop),
-                            tint = StatusError,
-                            modifier = Modifier.size(20.dp)
+                            imageVector = if (sttState.isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                            contentDescription = stringResource(R.string.cd_mic_button),
+                            tint = if (sttState.isListening) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
-            } else {
-                Surface(
-                    onClick = {
-                        if (draftText.isNotBlank() && !isBusy) {
-                            onSendMessage(draftText)
-                            draftText = ""
+
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it },
+                    placeholder = {
+                        Text(
+                            text = stringResource(R.string.hint_prompt_input),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    singleLine = true,
+                    shape = PillShape,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (draftText.isNotBlank() && !isBusy) {
+                                onSendMessage(draftText)
+                                draftText = ""
+                            }
                         }
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (draftText.isNotBlank() && !isBusy) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ),
                     modifier = Modifier
-                        .size(48.dp)
-                        .testTag("send_button")
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (isBusy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        } else {
+                        .weight(1f)
+                        .testTag("prompt_input")
+                )
+
+                if (isSpeaking) {
+                    Surface(
+                        onClick = onStopSpeaking,
+                        shape = PillShape,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .testTag("stop_speaking_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = stringResource(R.string.cd_send_button),
-                                tint = if (draftText.isNotBlank()) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(20.dp)
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = stringResource(R.string.action_stop),
+                                tint = semantic.danger,
+                                modifier = Modifier.size(22.dp)
                             )
+                        }
+                    }
+                } else {
+                    val canSend = draftText.isNotBlank() && !isBusy
+                    val sendBg by animateColorAsState(
+                        targetValue = if (canSend) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                        animationSpec = M3EMotion.effectsSpring(),
+                        label = "send_btn_bg"
+                    )
+                    Surface(
+                        onClick = {
+                            if (canSend) {
+                                onSendMessage(draftText)
+                                draftText = ""
+                            }
+                        },
+                        shape = PillShape,
+                        color = sendBg,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .testTag("send_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = stringResource(R.string.cd_send_button),
+                                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -581,91 +814,109 @@ fun ConsoleScreen(
 }
 
 @Composable
-private fun CompactNanoStatusBar(
+private fun ExpressiveNanoStatusCard(
     state: NanoModelState,
+    nanoToolsSupported: Boolean,
     onCheck: () -> Unit,
     onDownload: () -> Unit
 ) {
-    val dotColor = when (state) {
-        NanoModelState.Available -> SignalGreen
-        NanoModelState.Downloadable, is NanoModelState.Downloading -> SignalBlue
-        is NanoModelState.Unavailable, is NanoModelState.Error -> SignalAmber
+    val semantic = BotBridgeThemeTokens.semantic
+    val badgeBg = when (state) {
+        NanoModelState.Available -> semantic.greenContainer
+        NanoModelState.Downloadable, is NanoModelState.Downloading -> semantic.blueContainer
+        is NanoModelState.Unavailable, is NanoModelState.Error -> semantic.amberContainer
+        NanoModelState.Checking -> MaterialTheme.colorScheme.surfaceContainerHighest
+    }
+    val accentColor = when (state) {
+        NanoModelState.Available -> semantic.green
+        NanoModelState.Downloadable, is NanoModelState.Downloading -> semantic.blue
+        is NanoModelState.Unavailable, is NanoModelState.Error -> semantic.amber
         NanoModelState.Checking -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val text = when (state) {
-        NanoModelState.Checking -> "Gemini Nano: checking AICore..."
-        NanoModelState.Available -> "Gemini Nano: ready on-device"
-        NanoModelState.Downloadable -> "Gemini Nano: ready to download"
+        NanoModelState.Checking -> "Checking Gemini Nano via AICore..."
+        NanoModelState.Available -> if (nanoToolsSupported) {
+            "Gemini Nano ready • native tool calls"
+        } else {
+            "Gemini Nano ready • JSON tool loop"
+        }
+        NanoModelState.Downloadable -> "Gemini Nano ready to download"
         is NanoModelState.Downloading -> {
             val mb = state.bytesDownloaded / (1024f * 1024f)
-            if (mb > 0f) "Gemini Nano: downloading ${"%.1f".format(mb)} MB" else "Gemini Nano: downloading..."
+            if (mb > 0f) "Downloading Nano • ${"%.1f".format(mb)} MB" else "Downloading Gemini Nano..."
         }
-        is NanoModelState.Unavailable -> "Gemini Nano unavailable — using direct TTS output"
-        is NanoModelState.Error -> "Gemini Nano error: ${state.message}"
+        is NanoModelState.Unavailable -> "Nano unavailable • direct TTS fallback"
+        is NanoModelState.Error -> "Nano error: ${state.message}"
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
-            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Surface(
+        shape = ExpressiveCardShape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(dotColor)
-        )
-        Text(
-            text = text,
-            fontFamily = JetBrainsMonoFontFamily,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        when (state) {
-            NanoModelState.Downloadable -> {
-                IconButton(
-                    onClick = onDownload,
-                    modifier = Modifier.testTag("download_nano_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = stringResource(R.string.action_download_nano),
-                        tint = SignalBlue,
-                        modifier = Modifier.size(18.dp)
-                    )
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            ScallopIconBadge(
+                icon = Icons.Rounded.AutoAwesome,
+                containerColor = badgeBg,
+                iconColor = accentColor,
+                size = 36.dp,
+                iconSize = 18.dp,
+                lobes = 8,
+                spinning = state is NanoModelState.Downloading || state == NanoModelState.Checking
+            )
+            Text(
+                text = text,
+                fontFamily = JetBrainsMonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            when (state) {
+                NanoModelState.Downloadable -> {
+                    IconButton(
+                        onClick = onDownload,
+                        modifier = Modifier.testTag("download_nano_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = stringResource(R.string.action_download_nano),
+                            tint = semantic.blue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
-            }
-            is NanoModelState.Downloading, NanoModelState.Checking -> {
-                Box(
-                    modifier = Modifier.size(48.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = dotColor
-                    )
+                is NanoModelState.Downloading, NanoModelState.Checking -> {
+                    Box(
+                        modifier = Modifier.size(48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.5.dp,
+                            color = accentColor
+                        )
+                    }
                 }
-            }
-            else -> {
-                IconButton(
-                    onClick = onCheck,
-                    modifier = Modifier.testTag("check_nano_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = stringResource(R.string.action_check_nano),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
+                else -> {
+                    IconButton(
+                        onClick = onCheck,
+                        modifier = Modifier.testTag("check_nano_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = stringResource(R.string.action_check_nano),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
@@ -677,84 +928,109 @@ private fun ChatTurnRow(
     turn: ChatTurn,
     onReplay: () -> Unit
 ) {
+    val semantic = BotBridgeThemeTokens.semantic
     val isUser = turn.role == ChatTurn.Role.USER
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = if (isUser) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+    val bubbleShape = if (isUser) {
+        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 24.dp, bottomEnd = 6.dp)
+    } else {
+        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 6.dp, bottomEnd = 24.dp)
+    }
+    val bubbleBg = if (isUser) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val textColor = if (isUser) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        Surface(
+            shape = bubbleShape,
+            color = bubbleBg,
+            modifier = Modifier.widthIn(max = 560.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = if (isUser) "USER  •  ${turn.source}" else "ASSISTANT  •  ${turn.source}",
-                    fontFamily = JetBrainsMonoFontFamily,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Medium,
-                    color = if (isUser) SignalBlue else SignalGreen
-                )
-                if (!isUser && turn.audioId != null) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable(onClick = onReplay)
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = stringResource(R.string.cd_play_audio),
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = "Play",
-                            fontFamily = JetBrainsMonoFontFamily,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-            }
-
-            Text(
-                text = turn.text,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-
-            turn.trace?.let { trace ->
-                val metrics = buildList {
-                    trace.toolUsed?.let { add("tool:$it") }
-                    if (trace.ttfaMs > 0) add("ttfa ${trace.ttfaMs}ms")
-                    if (trace.sttMs > 0) add("stt ${trace.sttMs}ms")
-                    if (trace.llmMs > 0) add("llm ${trace.llmMs}ms")
-                    add("tts ${trace.ttsMs}ms")
-                    add("dsp ${trace.dspMs}ms")
-                    add("${trace.wavBytes / 1024}KB")
-                }.joinToString("  /  ")
-                Text(
-                    text = metrics,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                trace.spokenText?.let { spoken ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "tts: \"$spoken\"",
+                        text = if (isUser) "YOU  •  ${turn.source}" else "BOTBRIDGE  •  ${turn.source}",
                         fontFamily = JetBrainsMonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = SignalBlue.copy(alpha = 0.85f)
+                        fontWeight = FontWeight.Bold,
+                        color = if (isUser) MaterialTheme.colorScheme.primary else semantic.green
                     )
+                    if (!isUser && turn.audioId != null) {
+                        Row(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .clickable(onClick = onReplay)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = stringResource(R.string.cd_play_audio),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Play",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = turn.text,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = textColor
+                )
+
+                turn.trace?.let { trace ->
+                    val metrics = buildList {
+                        if (trace.toolCallCount > 0) add("${trace.toolCallCount} tool(s)")
+                        else trace.toolUsed?.let { add("tool:$it") }
+                        trace.toolMode?.takeIf { it != "none" && it != "tts_only" }?.let { add(it) }
+                        if (trace.ttfaMs > 0) add("ttfa ${trace.ttfaMs}ms")
+                        if (trace.sttMs > 0) add("stt ${trace.sttMs}ms")
+                        if (trace.llmMs > 0) add("llm ${trace.llmMs}ms")
+                        if (trace.ttsMs > 0) add("tts ${trace.ttsMs}ms")
+                        if (trace.dspMs > 0) add("dsp ${trace.dspMs}ms")
+                        if (trace.wavBytes > 0) add("${trace.wavBytes / 1024}KB")
+                    }.joinToString("  /  ")
+                    if (metrics.isNotEmpty()) {
+                        Text(
+                            text = metrics,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    trace.spokenText?.let { spoken ->
+                        Text(
+                            text = "tts: \"$spoken\"",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = semantic.blue
+                        )
+                    }
                 }
             }
         }
@@ -762,107 +1038,211 @@ private fun ChatTurnRow(
 }
 
 @Composable
-private fun CompactVadStrip(
-    telemetry: VadTelemetry,
-    onToggle: () -> Unit
-) {
-    val stateColor = when (telemetry.state) {
-        VadState.SPEECH, VadState.ONSET -> SignalGreen
-        VadState.TRAILING_SILENCE -> SignalAmber
-        VadState.END_OF_SPEECH -> SignalBlue
-        VadState.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
+private fun ToolTraceRow(turn: ChatTurn) {
+    val semantic = BotBridgeThemeTokens.semantic
+    var expanded by rememberSaveable(turn.id) { mutableStateOf(false) }
+    val isCall = turn.role == ChatTurn.Role.TOOL_CALL
+    val tc = turn.toolCall
+    val accent = when {
+        isCall -> semantic.amber
+        tc?.success == false -> semantic.danger
+        else -> semantic.blue
     }
-    val levelFrac = ((telemetry.energyDbfs + 72f) / 72f).coerceIn(0f, 1f)
-    val threshFrac = ((telemetry.thresholdDbfs + 72f) / 72f).coerceIn(0f, 1f)
+    val container = when {
+        isCall -> semantic.amberContainer.copy(alpha = 0.65f)
+        tc?.success == false -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+        else -> semantic.blueContainer.copy(alpha = 0.65f)
+    }
+    val header = if (isCall) {
+        "CALL #${tc?.turnIndex ?: 1}  •  ${tc?.toolName ?: "tool"}"
+    } else {
+        "RESULT #${tc?.turnIndex ?: 1}  •  ${tc?.toolName ?: "tool"}  (${tc?.durationMs ?: 0}ms)"
+    }
+    val preview = if (isCall) {
+        tc?.argumentsJson ?: turn.text
+    } else {
+        tc?.summary?.ifBlank { turn.text } ?: turn.text
+    }
+    val detail = if (isCall) tc?.argumentsJson else tc?.resultJson
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        onClick = { expanded = !expanded },
+        shape = RoundedCornerShape(18.dp),
+        color = container,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+            .testTag("tool_trace_${turn.id}")
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (telemetry.isMonitoring) stateColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                Text(
+                    text = header,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse tool trace" else "Expand tool trace",
+                    tint = accent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = preview,
+                fontFamily = JetBrainsMonoFontFamily,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (expanded) 12 else 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            AnimatedVisibility(
+                visible = expanded && !detail.isNullOrBlank(),
+                enter = fadeIn(M3EMotion.effectsSpring()) + expandVertically(M3EMotion.spatialSpring()),
+                exit = fadeOut(M3EMotion.effectsSpring()) + shrinkVertically(M3EMotion.spatialSpring())
+            ) {
+                Text(
+                    text = detail.orEmpty(),
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.7f))
+                        .padding(10.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpressiveVadCard(
+    telemetry: VadTelemetry,
+    onToggle: () -> Unit
+) {
+    val semantic = BotBridgeThemeTokens.semantic
+    val stateColor = when (telemetry.state) {
+        VadState.SPEECH, VadState.ONSET -> semantic.green
+        VadState.TRAILING_SILENCE -> semantic.amber
+        VadState.END_OF_SPEECH -> semantic.blue
+        VadState.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val levelFrac = ((telemetry.energyDbfs + 72f) / 72f).coerceIn(0f, 1f)
+    val threshFrac = ((telemetry.thresholdDbfs + 72f) / 72f).coerceIn(0f, 1f)
+
+    ExpressiveSectionCard(
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        contentPadding = 14.dp,
+        spacing = 10.dp
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ScallopIconBadge(
+                    icon = Icons.Rounded.GraphicEq,
+                    containerColor = if (telemetry.isMonitoring) stateColor.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    iconColor = if (telemetry.isMonitoring) stateColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    size = 38.dp,
+                    iconSize = 19.dp,
+                    lobes = 8,
+                    spinning = telemetry.isMonitoring && (telemetry.state == VadState.SPEECH || telemetry.state == VadState.ONSET)
+                )
+                Column {
+                    Text(
+                        text = if (telemetry.isMonitoring) "VAD • ${telemetry.state.name}" else "Voice Activity",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (telemetry.isMonitoring) stateColor else MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = if (telemetry.isMonitoring) "VAD  •  ${telemetry.state.name}" else "VAD  •  IDLE",
+                        text = telemetry.error ?: if (telemetry.isMonitoring) {
+                            "${telemetry.energyDbfs.toInt()} dBFS  •  thr ${telemetry.thresholdDbfs.toInt()}  •  utt ${telemetry.completedUtterances}"
+                        } else {
+                            "Idle • on-phone VAD + ASR"
+                        },
                         fontFamily = JetBrainsMonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (telemetry.isMonitoring) stateColor else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (telemetry.error != null) semantic.danger else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                OutlinedButton(
+            }
+            if (telemetry.isMonitoring) {
+                Button(
                     onClick = onToggle,
-                    shape = RoundedCornerShape(6.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    shape = PillShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = semantic.danger
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     modifier = Modifier
                         .height(48.dp)
                         .testTag("vad_toggle_button")
                 ) {
-                    Text(
-                        text = if (telemetry.isMonitoring) "Stop VAD" else "Start VAD",
-                        fontFamily = JetBrainsMonoFontFamily,
-                        style = MaterialTheme.typography.labelSmall
-                    )
+                    Text("Stop", style = MaterialTheme.typography.labelLarge)
+                }
+            } else {
+                FilledTonalButton(
+                    onClick = onToggle,
+                    shape = PillShape,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("vad_toggle_button")
+                ) {
+                    Text("Start VAD", style = MaterialTheme.typography.labelLarge)
                 }
             }
+        }
 
-            // dBFS meter bar with adaptive threshold marker
+        // Expressive thick pill dBFS meter bar with adaptive threshold marker
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(10.dp)
+                .clip(PillShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+        ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                    .fillMaxWidth(if (telemetry.isMonitoring) levelFrac else 0.04f)
+                    .height(10.dp)
+                    .clip(PillShape)
+                    .background(stateColor)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(threshFrac)
+                    .height(10.dp),
+                contentAlignment = Alignment.CenterEnd
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(if (telemetry.isMonitoring) levelFrac else 0.02f)
-                        .height(6.dp)
-                        .background(stateColor)
+                        .width(4.dp)
+                        .height(10.dp)
+                        .clip(PillShape)
+                        .background(semantic.amber)
                 )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(threshFrac)
-                        .height(6.dp),
-                    contentAlignment = Alignment.CenterEnd
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(2.dp)
-                            .height(6.dp)
-                            .background(SignalAmber)
-                    )
-                }
             }
-
-            Text(
-                text = telemetry.error ?: if (telemetry.isMonitoring) {
-                    "${telemetry.energyDbfs.toInt()} dBFS  /  floor ${telemetry.noiseFloorDbfs.toInt()}  /  thr ${telemetry.thresholdDbfs.toInt()}  /  zcr ${"%.2f".format(telemetry.zcr)}  /  utt ${telemetry.completedUtterances}"
-                } else {
-                    "ESP32 wake word -> phone VAD, ASR, LLM, TTS"
-                },
-                fontFamily = JetBrainsMonoFontFamily,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (telemetry.error != null) StatusError else MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }

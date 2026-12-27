@@ -44,11 +44,12 @@ BotBridge also runs as a **BLE Central / GATT Client** inside the same foregroun
 | --- | --- | --- |
 | `GET` | `/health` | Server health, IP/port, Gemini Nano status, active preset, VAD settings |
 | `GET` | `/api/display` | Latest wrapped ESP32 display lines, emotion tag, and audio state |
+| `GET` | `/api/tools` | List all 23 registered AI agent tools (`name`, `category`, `description`) |
 | `GET` | `/api/audio/{id}` | Stream a cached 16 kHz mono WAV clip by `audio_id` |
 | `POST` | `/api/wake` | Notify phone that ESP32 wake word fired; starts a tracked VAD session |
 | `POST` | `/api/audio` | Upload raw 16 kHz PCM or WAV buffer for phone-side VAD analysis (optional `X-Transcript`) |
-| `POST` | `/api/chat` | Send prompt text; returns complete JSON reply + WAV URL (and optional base64 WAV) |
-| `POST` | `/api/chat/stream` | Send prompt text; streams NDJSON audio chunks live as Gemini Nano generates tokens |
+| `POST` | `/api/chat` | Run multi-turn agent; saves tool calls locally & returns **only** final spoken reply + WAV |
+| `POST` | `/api/chat/stream` | Run multi-turn agent; streams NDJSON audio chunks for the **final** reply only |
 
 Unknown paths return `404 Not Found` with:
 ```json
@@ -57,6 +58,7 @@ Unknown paths return `404 Not Found` with:
   "endpoints": [
     "GET /health",
     "GET /api/display",
+    "GET /api/tools",
     "GET /api/audio/{id}",
     "POST /api/wake",
     "POST /api/chat",
@@ -257,6 +259,7 @@ Processes a text prompt through tool routing → Gemini Nano (if `AVAILABLE` and
 ```
 
 - `tool_used` is omitted when no tool was invoked.
+- `tool_call_count` and `tool_mode` (`native_fc`, `structured_json`, `none`, `tts_only`) report agent execution metadata without speaking tool calls. All intermediate tool calls & results are persisted in the phone's conversation history.
 - `audio_base64` is omitted when `include_audio_base64` is `false`.
 
 ### Errors

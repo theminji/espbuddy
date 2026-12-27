@@ -51,6 +51,9 @@ class SettingsStore(private val context: Context) {
         val BLE_AUTO_RECONNECT = booleanPreferencesKey("ble_auto_reconnect")
         val BLE_LAST_ADDRESS = stringPreferencesKey("ble_last_address")
         val BLE_LAST_NAME = stringPreferencesKey("ble_last_name")
+        val API_AUTH_TOKEN = stringPreferencesKey("api_auth_token")
+        val BLE_AUDIO_DOWNLINK = booleanPreferencesKey("ble_audio_downlink")
+        val USE_ALARM_CLOCK = booleanPreferencesKey("use_alarm_clock_for_timers")
     }
 
     val settingsFlow: Flow<BotSettings> = context.botBridgeDataStore.data.map { prefs ->
@@ -98,7 +101,10 @@ class SettingsStore(private val context: Context) {
             autoStartServer = prefs[Keys.AUTO_START_SERVER] ?: false,
             bleAutoReconnect = prefs[Keys.BLE_AUTO_RECONNECT] ?: true,
             bleLastDeviceAddress = prefs[Keys.BLE_LAST_ADDRESS].orEmpty(),
-            bleLastDeviceName = prefs[Keys.BLE_LAST_NAME].orEmpty()
+            bleLastDeviceName = prefs[Keys.BLE_LAST_NAME].orEmpty(),
+            apiAuthToken = prefs[Keys.API_AUTH_TOKEN].orEmpty(),
+            bleStreamAudioDownlink = prefs[Keys.BLE_AUDIO_DOWNLINK] ?: false,
+            useAlarmClockForTimers = prefs[Keys.USE_ALARM_CLOCK] ?: false
         )
     }
 
@@ -236,5 +242,17 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.BLE_LAST_ADDRESS] = address
             prefs[Keys.BLE_LAST_NAME] = name
         }
+    }
+
+    suspend fun updateApiAuthToken(token: String) {
+        context.botBridgeDataStore.edit { it[Keys.API_AUTH_TOKEN] = token.trim() }
+    }
+
+    suspend fun updateBleStreamAudioDownlink(enabled: Boolean) {
+        context.botBridgeDataStore.edit { it[Keys.BLE_AUDIO_DOWNLINK] = enabled }
+    }
+
+    suspend fun updateUseAlarmClockForTimers(enabled: Boolean) {
+        context.botBridgeDataStore.edit { it[Keys.USE_ALARM_CLOCK] = enabled }
     }
 }

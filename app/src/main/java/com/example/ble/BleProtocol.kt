@@ -82,11 +82,71 @@ enum class BlePacketKind(val tag: Byte) {
     TEXT(0x01),
     PCM_UPLINK(0x02),
     AUDIO_DOWNLINK(0x03),
-    CONTROL(0x04)
+    CONTROL(0x04);
+
+    companion object {
+        fun fromTag(tag: Byte): BlePacketKind? = entries.firstOrNull { it.tag == tag }
+    }
+}
+
+object BleControlCmd {
+    const val START_PCM: Byte = 0x01
+    const val END_PCM: Byte = 0x02
+    const val CANCEL_PCM: Byte = 0x03
 }
 
 /**
- * Transport abstraction so future PCM audio streaming and playback can reuse the BLE layer.
+ * Framed binary packet format coexisting safely with plain UTF-8 text prompts:
+ * `[0xBB, kindByte, seqHi, seqLo, lenHi, lenLo, payload...]`
+ */
+data class BleBinaryFrame(
+    val kind: BlePacketKind,
+    val seq: Int,
+    val payload: ByteArray
+) {
+    fun encode(): ByteArray {
+        val len = payload.size.coerceAtMost(0xFFFF)
+        val out = ByteArray(HEADER_BYTES + len)
+        out[0] = MAGIC
+        out[1] = kind.tag
+        out[2] = ((seq ushr 8) and 0xFF).toByte()
+        out[3] = (seq and 0xFF).toByte()
+        out[4] = ((len ushr 8) and 0xFF).toByte()
+        out[5] = (len and 0xFF).toByte()
+        if (len > 0) System.arraycopy(payload, 0, out, HEADER_BYTES, len)
+        return out
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BleBinaryFrame) return false
+        return kind == other.kind && seq == other.seq && payload.contentEquals(other.payload)
+    }
+
+    override fun hashCode(): Int = 31 * (31 * kind.hashCode() + seq) + payload.contentHashCode()
+
+    companion object {
+        const val MAGIC: Byte = 0xBB.toByte()
+        const val HEADER_BYTES = 6
+
+        fun isBinaryFrameStart(bytes: ByteArray): Boolean =
+            bytes.size >= HEADER_BYTES && bytes[0] == MAGIC && BlePacketKind.fromTag(bytes[1]) != null
+
+        fun decode(bytes: ByteArray): BleBinaryFrame? {
+            if (!isBinaryFrameStart(bytes)) return null
+            val kind = BlePacketKind.fromTag(bytes[1]) ?: return null
+            val seq = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
+            val len = ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
+            val available = (bytes.size - HEADER_BYTES).coerceAtLeast(0)
+            val copyLen = minOf(len, available)
+            val payload = if (copyLen > 0) bytes.copyOfRange(HEADER_BYTES, HEADER_BYTES + copyLen) else ByteArray(0)
+            return BleBinaryFrame(kind, seq, payload)
+        }
+    }
+}
+
+/**
+ * Transport abstraction so PCM audio streaming and playback reuse the BLE layer cleanly.
  */
 interface BleTransport {
     fun startScan()

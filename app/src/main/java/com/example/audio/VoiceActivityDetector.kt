@@ -276,7 +276,7 @@ class VoiceActivityDetector(
             )
         }
 
-        private fun decodePcmOrWav(bytes: ByteArray, defaultSampleRate: Int): Pair<ShortArray, Int> {
+        fun decodePcmOrWav(bytes: ByteArray, defaultSampleRate: Int): Pair<ShortArray, Int> {
             val isWav = bytes.size >= 44 &&
                 bytes[0] == 'R'.code.toByte() &&
                 bytes[1] == 'I'.code.toByte() &&

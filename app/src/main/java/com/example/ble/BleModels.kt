@@ -57,6 +57,9 @@ data class BleUiState(
     val lastPrompt: String? = null,
     val lastReplyAscii: String? = null,
     val lastChunksSent: Int = 0,
+    val binaryRxBytes: Long = 0L,
+    val binaryTxBytes: Long = 0L,
+    val lastAsrText: String? = null,
     val discoveredDevices: List<BleDiscoveredDevice> = emptyList(),
     val logs: List<BleLogEntry> = emptyList(),
     val lastError: String? = null

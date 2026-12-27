@@ -52,7 +52,6 @@ class BleGattManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val onPromptReceived: (String) -> Unit,
-    @Suppress("unused")
     private val onBinaryReceived: ((ByteArray) -> Unit)? = null
 ) : BleTransport {
 
@@ -107,6 +106,11 @@ class BleGattManager(
     private val opMutex = Mutex()
     private val rxBufferLock = Any()
     private val rxBuffer = ByteArrayOutputStream()
+    private val pcmBufferLock = Any()
+    private val pcmBuffer = ByteArrayOutputStream()
+    @Volatile
+    private var inPcmStream = false
+    private val MAX_PCM_BUFFER_BYTES = 4 * 1024 * 1024
 
     @Volatile
     private var gatt: BluetoothGatt? = null
@@ -679,7 +683,7 @@ class BleGattManager(
     }
 
     /**
-     * Future hook for streaming binary payloads (e.g. synthesized audio frames) over BLE.
+     * Streams synthesized audio frames back to the ESP32-C3 wrapped in `0xBB` binary frames.
      */
     override suspend fun sendBinaryFrame(payload: ByteArray, maxChunkBytes: Int): Int {
         val safeMax = maxChunkBytes.coerceIn(1, 512)
@@ -692,7 +696,40 @@ class BleGattManager(
             sentChunks++
             offset = end
         }
+        if (sentChunks > 0) {
+            _uiState.update { it.copy(binaryTxBytes = it.binaryTxBytes + payload.size) }
+        }
         return sentChunks
+    }
+
+    suspend fun sendAudioDownlink(pcm16Bytes: ByteArray): Int {
+        if (pcm16Bytes.isEmpty()) return 0
+        val mtuPayload = (_uiState.value.negotiatedMtu - 3).coerceIn(BleProtocol.MAX_CHUNK_BYTES, 240)
+        val innerMax = (mtuPayload - BleBinaryFrame.HEADER_BYTES).coerceAtLeast(14)
+        var totalChunks = 0
+        var seq = 0
+        var offset = 0
+        while (offset < pcm16Bytes.size) {
+            val end = (offset + innerMax).coerceAtMost(pcm16Bytes.size)
+            val frame = BleBinaryFrame(
+                kind = BlePacketKind.AUDIO_DOWNLINK,
+                seq = seq++,
+                payload = pcm16Bytes.copyOfRange(offset, end)
+            )
+            val sent = sendBinaryFrame(frame.encode(), mtuPayload)
+            if (sent == 0) break
+            totalChunks += sent
+            offset = end
+        }
+        // Send END_PCM control frame
+        sendBinaryFrame(BleBinaryFrame(BlePacketKind.CONTROL, seq, byteArrayOf(BleControlCmd.END_PCM)).encode(), mtuPayload)
+        addLog(BleLogDirection.TX, "Audio downlink: ${pcm16Bytes.size}B PCM in $seq frame(s)", pcm16Bytes.size)
+        return totalChunks
+    }
+
+    fun recordLastAsr(text: String) {
+        _uiState.update { it.copy(lastAsrText = text) }
+        addLog(BleLogDirection.RX, "Offline ASR: \"$text\"")
     }
 
     fun setProcessingPrompt(active: Boolean, prompt: String? = null) {
@@ -833,6 +870,25 @@ class BleGattManager(
 
     private fun handleIncomingTxBytes(value: ByteArray) {
         if (value.isEmpty()) return
+
+        // Route framed binary packets (0xBB magic header) away from UTF-8 text prompts
+        if (BleBinaryFrame.isBinaryFrameStart(value)) {
+            val frame = BleBinaryFrame.decode(value) ?: return
+            handleBinaryFrame(frame)
+            return
+        }
+
+        // If ESP32 is inside an active PCM stream without per-packet headers, append raw bytes
+        if (inPcmStream) {
+            synchronized(pcmBufferLock) {
+                if (pcmBuffer.size() + value.size <= MAX_PCM_BUFFER_BYTES) {
+                    pcmBuffer.write(value)
+                }
+            }
+            _uiState.update { it.copy(binaryRxBytes = it.binaryRxBytes + value.size) }
+            return
+        }
+
         val completedPrompts = mutableListOf<String>()
         synchronized(rxBufferLock) {
             if (rxBuffer.size() + value.size > BleProtocol.MAX_PENDING_RX_BYTES) {
@@ -872,6 +928,51 @@ class BleGattManager(
         }
     }
 
+    private fun handleBinaryFrame(frame: BleBinaryFrame) {
+        when (frame.kind) {
+            BlePacketKind.CONTROL -> {
+                when (frame.payload.firstOrNull()) {
+                    BleControlCmd.START_PCM -> {
+                        synchronized(pcmBufferLock) { pcmBuffer.reset() }
+                        inPcmStream = true
+                        addLog(BleLogDirection.RX, "PCM mic stream started")
+                    }
+                    BleControlCmd.END_PCM -> {
+                        inPcmStream = false
+                        val pcm = synchronized(pcmBufferLock) {
+                            val bytes = pcmBuffer.toByteArray()
+                            pcmBuffer.reset()
+                            bytes
+                        }
+                        addLog(BleLogDirection.RX, "PCM mic stream ended (${pcm.size}B)", pcm.size)
+                        if (pcm.isNotEmpty()) {
+                            scope.launch(Dispatchers.IO) { onBinaryReceived?.invoke(pcm) }
+                        }
+                    }
+                    BleControlCmd.CANCEL_PCM -> {
+                        inPcmStream = false
+                        synchronized(pcmBufferLock) { pcmBuffer.reset() }
+                        addLog(BleLogDirection.SYS, "PCM mic stream cancelled")
+                    }
+                }
+            }
+            BlePacketKind.PCM_UPLINK -> {
+                inPcmStream = true
+                synchronized(pcmBufferLock) {
+                    if (pcmBuffer.size() + frame.payload.size <= MAX_PCM_BUFFER_BYTES) {
+                        pcmBuffer.write(frame.payload)
+                    }
+                }
+                _uiState.update { it.copy(binaryRxBytes = it.binaryRxBytes + frame.payload.size) }
+            }
+            BlePacketKind.TEXT -> {
+                val text = String(frame.payload, StandardCharsets.UTF_8).trim()
+                if (text.isNotEmpty()) dispatchPrompt(text)
+            }
+            BlePacketKind.AUDIO_DOWNLINK -> Unit
+        }
+    }
+
     private fun dispatchPrompt(prompt: String) {
         addLog(BleLogDirection.RX, "Prompt: \"$prompt\"", prompt.toByteArray(StandardCharsets.UTF_8).size)
         _uiState.update { it.copy(lastPrompt = prompt) }
@@ -899,7 +1000,9 @@ class BleGattManager(
 
     private fun clearRxBuffer() {
         rxFlushJob?.cancel()
+        inPcmStream = false
         synchronized(rxBufferLock) { rxBuffer.reset() }
+        synchronized(pcmBufferLock) { pcmBuffer.reset() }
     }
 
     private fun closeGattOnly() {

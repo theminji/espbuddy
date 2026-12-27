@@ -4,14 +4,28 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Forum
@@ -23,15 +37,13 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,9 +52,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -53,11 +68,13 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.BotBridgeViewModel
+import com.example.ui.components.PillShape
 import com.example.ui.screens.BleScreen
 import com.example.ui.screens.ConsoleScreen
 import com.example.ui.screens.EspApiScreen
 import com.example.ui.screens.VoiceLabScreen
 import com.example.ui.theme.BotBridgeTheme
+import com.example.ui.theme.M3EMotion
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
@@ -147,6 +164,15 @@ fun BotBridgeApp(
     val displayFrame by viewModel.displayFrame.collectAsStateWithLifecycle()
     val apiLogs by viewModel.apiLogs.collectAsStateWithLifecycle()
     val turns by viewModel.turns.collectAsStateWithLifecycle()
+    val threads by viewModel.threads.collectAsStateWithLifecycle()
+    val activeThreadId by viewModel.activeThreadId.collectAsStateWithLifecycle()
+    val contextTokensUsed by viewModel.contextTokensUsed.collectAsStateWithLifecycle()
+    val activeTimers by viewModel.activeTimers.collectAsStateWithLifecycle()
+    val voskState by viewModel.voskState.collectAsStateWithLifecycle()
+    val agentMemories by viewModel.agentMemories.collectAsStateWithLifecycle()
+    val agentTasks by viewModel.agentTasks.collectAsStateWithLifecycle()
+    val nanoToolsSupported by viewModel.nanoToolsSupported.collectAsStateWithLifecycle()
+    val activeToolLabel by viewModel.activeToolLabel.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val lastLoopbackResponse by viewModel.lastLoopbackResponse.collectAsStateWithLifecycle()
@@ -178,38 +204,10 @@ fun BotBridgeApp(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
                 if (!useRail) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 0.dp
-                    ) {
-                        NAV_TABS.forEach { tab ->
-                            val selected = currentDest?.hasRoute(tab.route::class) == true
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { navigateToTab(tab.route) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = stringResource(tab.labelRes)
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = stringResource(tab.labelRes),
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.onBackground,
-                                    selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                    indicatorColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                modifier = Modifier.testTag(tab.testTag)
-                            )
-                        }
-                    }
+                    ExpressiveFloatingNavBar(
+                        currentDestMatches = { tab -> currentDest?.hasRoute(tab.route::class) == true },
+                        onSelectTab = { tab -> navigateToTab(tab.route) }
+                    )
                 }
             }
         ) { innerPadding ->
@@ -220,23 +218,43 @@ fun BotBridgeApp(
                     .imePadding()
             ) {
                 if (useRail) {
-                    NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        Spacer(modifier = Modifier.height(12.dp))
                         NAV_TABS.forEach { tab ->
                             val selected = currentDest?.hasRoute(tab.route::class) == true
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (selected) 1.12f else 1f,
+                                animationSpec = M3EMotion.spatialSpring(),
+                                label = "rail_icon_scale"
+                            )
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = { navigateToTab(tab.route) },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = stringResource(tab.labelRes)
+                                        contentDescription = stringResource(tab.labelRes),
+                                        modifier = Modifier.graphicsLayer {
+                                            scaleX = iconScale
+                                            scaleY = iconScale
+                                        }
                                     )
                                 },
-                                label = { Text(stringResource(tab.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                },
                                 colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.onBackground,
-                                    selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                    indicatorColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                                 ),
                                 modifier = Modifier.testTag(tab.testTag)
                             )
@@ -263,10 +281,25 @@ fun BotBridgeApp(
                                 bleState = bleState,
                                 displayFrame = displayFrame,
                                 turns = turns,
+                                threads = threads,
+                                activeThreadId = activeThreadId,
+                                contextTokensUsed = contextTokensUsed,
+                                activeTimers = activeTimers,
                                 isBusy = isBusy,
                                 isSpeaking = isSpeaking,
                                 playbackLevel = playbackLevel,
+                                nanoToolsSupported = nanoToolsSupported,
+                                activeToolLabel = activeToolLabel,
                                 onNewChat = viewModel::startNewChat,
+                                onCreateThread = viewModel::createNewThread,
+                                onSelectThread = viewModel::switchThread,
+                                onRenameThread = viewModel::renameThread,
+                                onDeleteThread = viewModel::deleteThread,
+                                onExportThread = viewModel::exportActiveThread,
+                                onCancelTimer = viewModel::cancelTimer,
+                                onNotice = { msg ->
+                                    uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                },
                                 onSendMessage = { viewModel.handleUserInput(it, source = "UI") },
                                 onToggleMic = viewModel::toggleListening,
                                 onToggleVad = viewModel::toggleVadMonitor,
@@ -291,6 +324,23 @@ fun BotBridgeApp(
                                 settings = settings,
                                 isTtsReady = isTtsReady,
                                 importedModels = importedModels,
+                                voskState = voskState,
+                                memories = agentMemories,
+                                tasks = agentTasks,
+                                savedMemoryCount = agentMemories.size,
+                                savedTaskCount = agentTasks.size,
+                                onClearMemories = viewModel::clearAgentMemories,
+                                onClearTasks = viewModel::clearAgentTasks,
+                                onAddMemory = viewModel::addMemory,
+                                onUpdateMemory = viewModel::updateMemory,
+                                onDeleteMemory = viewModel::deleteMemory,
+                                onAddTask = viewModel::addTask,
+                                onUpdateTask = viewModel::updateTask,
+                                onToggleTaskDone = viewModel::toggleTaskDone,
+                                onDeleteTask = viewModel::deleteTask,
+                                onDownloadVosk = viewModel::downloadVoskModel,
+                                onImportVoskZip = viewModel::importVoskModelZip,
+                                onDeleteVosk = viewModel::deleteVoskModel,
                                 onSelectPreset = viewModel::selectPreset,
                                 onSaveNewPreset = viewModel::saveNewPreset,
                                 onUpdateExistingPreset = viewModel::updateExistingPreset,
@@ -329,6 +379,7 @@ fun BotBridgeApp(
                                 onSendTestReply = viewModel::sendBleTestReply,
                                 onRequestBond = viewModel::requestBleBond,
                                 onToggleAutoReconnect = viewModel::updateBleAutoReconnect,
+                                onToggleAudioDownlink = viewModel::updateBleStreamAudioDownlink,
                                 onClearLogs = viewModel::clearBleLogs,
                                 onRefreshStatus = viewModel::refreshBleStatus
                             )
@@ -352,12 +403,105 @@ fun BotBridgeApp(
                                 onUpdateTtsFallback = viewModel::updateTtsDirectFallback,
                                 onUpdateKeepAwakeLock = viewModel::updateKeepAwakeLock,
                                 onUpdateAutoStartServer = viewModel::updateAutoStartServer,
+                                onUpdateApiAuthToken = viewModel::updateApiAuthToken,
+                                onUpdateUseAlarmClock = viewModel::updateUseAlarmClockForTimers,
                                 onUpdatePersona = viewModel::updatePersona,
                                 onRunLoopbackTest = viewModel::sendLoopbackEsp32Test,
                                 onClearLogs = viewModel::clearLogs,
                                 onCopiedNotice = { msg ->
                                     uiScope.launch { snackbarHostState.showSnackbar(msg) }
                                 }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpressiveFloatingNavBar(
+    currentDestMatches: (NavTab) -> Boolean,
+    onSelectTab: (NavTab) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(32.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shadowElevation = 6.dp,
+            tonalElevation = 4.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 460.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                NAV_TABS.forEach { tab ->
+                    val selected = currentDestMatches(tab)
+                    val indicatorBg by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        animationSpec = M3EMotion.effectsSpring(),
+                        label = "nav_pill_bg"
+                    )
+                    val contentTint by animateColorAsState(
+                        targetValue = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        animationSpec = M3EMotion.effectsSpring(),
+                        label = "nav_pill_tint"
+                    )
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (selected) 1.1f else 0.96f,
+                        animationSpec = M3EMotion.spatialSpring(),
+                        label = "nav_icon_scale"
+                    )
+                    val interactionSource = remember { MutableInteractionSource() }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(56.dp)
+                            .clip(PillShape)
+                            .background(indicatorBg)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                onClick = { onSelectTab(tab) }
+                            )
+                            .testTag(tab.testTag),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                contentDescription = stringResource(tab.labelRes),
+                                tint = contentTint,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    }
+                            )
+                            Text(
+                                text = stringResource(tab.labelRes),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
