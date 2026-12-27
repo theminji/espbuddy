@@ -255,9 +255,7 @@ object RobotDspProcessor {
     }
 
     fun computeWavRms(bytes: ByteArray): Float {
-        if (bytes.size < 4) return 0f
-        val start = if (bytes.size > 44 && isWavHeader(bytes)) 44 else 0
-        val bb = ByteBuffer.wrap(bytes, start, bytes.size - start).order(ByteOrder.LITTLE_ENDIAN)
+        val bb = pcmData(bytes).buffer
         var sumSq = 0.0
         var count = 0
         while (bb.remaining() >= 2) {
@@ -323,44 +321,51 @@ object RobotDspProcessor {
             bytes[11] == 'E'.code.toByte()
     }
 
-    private fun decodeWavToMonoFloat(bytes: ByteArray): DecodedWav {
-        if (!isWavHeader(bytes)) {
-            // Treat raw input as 16kHz mono PCM16
-            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            val count = bytes.size / 2
-            val out = FloatArray(count)
-            for (i in 0 until count) {
-                out[i] = bb.short / 32768f
-            }
-            return DecodedWav(out, TARGET_SAMPLE_RATE)
-        }
+    internal data class PcmData(
+        val buffer: ByteBuffer,
+        val sampleRate: Int,
+        val channels: Int = 1,
+        val bitsPerSample: Int = 16
+    )
 
+    internal fun pcmData(bytes: ByteArray, defaultRate: Int = TARGET_SAMPLE_RATE): PcmData {
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        if (!isWavHeader(bytes)) return PcmData(bb, defaultRate)
+
         var pos = 12
         var channels = 1
-        var sampleRate = 22050
+        var sampleRate = defaultRate
         var bitsPerSample = 16
-        var dataStart = 44
-        var dataSize = max(0, bytes.size - 44)
-
-        while (pos + 8 <= bytes.size) {
+        while (bytes.size - pos >= 8) {
             val chunkId = String(bytes, pos, 4, Charsets.US_ASCII)
-            val chunkSize = bb.getInt(pos + 4)
+            val size = bb.getInt(pos + 4).toLong() and 0xffffffffL
             pos += 8
-            if (chunkId == "fmt " && pos + 16 <= bytes.size) {
+            val remaining = bytes.size - pos
+            if (chunkId == "data") {
+                // Streaming WAV writers may use an unknown length until recording stops.
+                bb.position(pos)
+                bb.limit(pos + minOf(size, remaining.toLong()).toInt())
+                return PcmData(bb, sampleRate, channels, bitsPerSample)
+            }
+            if (size > remaining) break
+            if (chunkId == "fmt " && size >= 16) {
                 channels = bb.getShort(pos + 2).toInt().coerceAtLeast(1)
                 sampleRate = bb.getInt(pos + 4).coerceIn(8000, 48000)
                 bitsPerSample = bb.getShort(pos + 14).toInt()
-            } else if (chunkId == "data") {
-                dataStart = pos
-                dataSize = if (chunkSize > 0 && pos + chunkSize <= bytes.size) chunkSize else (bytes.size - pos)
-                break
             }
-            pos += max(0, chunkSize)
-            if (chunkSize % 2 == 1) pos += 1
+            val padded = size + size % 2
+            if (padded > remaining) break
+            pos += padded.toInt()
         }
+        bb.limit(0)
+        return PcmData(bb, sampleRate)
+    }
 
-        val bytesPerSample = max(1, bitsPerSample / 8)
+    private fun decodeWavToMonoFloat(bytes: ByteArray): DecodedWav {
+        val (bb, sampleRate, channels, bitsPerSample) = pcmData(bytes)
+        val dataStart = bb.position()
+        val dataSize = bb.remaining()
+        val bytesPerSample = if (bitsPerSample == 8) 1 else max(2, bitsPerSample / 8)
         val frameSize = bytesPerSample * channels
         val frameCount = dataSize / frameSize
         val mono = FloatArray(frameCount)
