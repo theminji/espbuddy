@@ -46,7 +46,9 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Stop
@@ -92,6 +94,8 @@ import com.example.ble.BleConnectionState
 import com.example.ble.BleUiState
 import com.example.ai.AgentOrchestrator
 import com.example.data.ActiveTimer
+import com.example.data.AgentMemoryEntry
+import com.example.data.AgentTask
 import com.example.data.BotSettings
 import com.example.data.ChatTurn
 import com.example.data.ConversationThreadMeta
@@ -106,6 +110,7 @@ import com.example.ui.components.EspOutputPreview
 import com.example.ui.components.ExpressiveCardShape
 import com.example.ui.components.ExpressivePillBadge
 import com.example.ui.components.ExpressiveSectionCard
+import com.example.ui.components.MemoryTasksManagerSheet
 import com.example.ui.components.PillShape
 import com.example.ui.components.ScallopIconBadge
 import com.example.ui.components.ThreadsAndExportSheet
@@ -128,6 +133,17 @@ fun ConsoleScreen(
     activeThreadId: String = "default",
     contextTokensUsed: Int = 0,
     activeTimers: List<ActiveTimer> = emptyList(),
+    memories: List<AgentMemoryEntry> = emptyList(),
+    tasks: List<AgentTask> = emptyList(),
+    onAddMemory: (String, String, String, Int?, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onUpdateMemory: (String, String, String, String, Int?, Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onToggleMemoryPinned: (String) -> Unit = {},
+    onRescoreAllMemories: () -> Unit = {},
+    onDeleteMemory: (String) -> Unit = {},
+    onAddTask: (String, String) -> Unit = { _, _ -> },
+    onUpdateTask: (String, String, String) -> Unit = { _, _, _ -> },
+    onToggleTaskDone: (String) -> Unit = {},
+    onDeleteTask: (String) -> Unit = {},
     isBusy: Boolean,
     isSpeaking: Boolean,
     playbackLevel: Float,
@@ -162,6 +178,7 @@ fun ConsoleScreen(
     var micPermissionMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingPermissionAction by rememberSaveable { mutableStateOf("mic") }
     var showThreadsSheet by rememberSaveable { mutableStateOf(false) }
+    var showMemorySheet by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     if (showThreadsSheet) {
@@ -176,6 +193,23 @@ fun ConsoleScreen(
             onDeleteThread = onDeleteThread,
             onExportThread = onExportThread,
             onNotice = onNotice
+        )
+    }
+
+    if (showMemorySheet) {
+        MemoryTasksManagerSheet(
+            memories = memories,
+            tasks = tasks,
+            onDismiss = { showMemorySheet = false },
+            onAddMemory = onAddMemory,
+            onUpdateMemory = onUpdateMemory,
+            onToggleMemoryPinned = onToggleMemoryPinned,
+            onRescoreAllMemories = onRescoreAllMemories,
+            onDeleteMemory = onDeleteMemory,
+            onAddTask = onAddTask,
+            onUpdateTask = onUpdateTask,
+            onToggleTaskDone = onToggleTaskDone,
+            onDeleteTask = onDeleteTask
         )
     }
 
@@ -416,6 +450,90 @@ fun ConsoleScreen(
                     onCheck = onCheckNano,
                     onDownload = onDownloadNano
                 )
+            }
+
+            val activeRollingSummary = threads.firstOrNull { it.id == activeThreadId }?.rollingSummary.orEmpty()
+            if (memories.isNotEmpty() || activeRollingSummary.isNotBlank()) {
+                item(key = "memory_summary_pills") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (memories.isNotEmpty()) {
+                            val pinnedCount = memories.count { it.pinned }
+                            val memLabel = if (pinnedCount > 0) {
+                                "${memories.size} memories • $pinnedCount pinned"
+                            } else {
+                                "${memories.size} ${if (memories.size == 1) "memory" else "memories"} loaded"
+                            }
+                            Surface(
+                                onClick = { showMemorySheet = true },
+                                shape = PillShape,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("active_memory_pill")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Psychology,
+                                        contentDescription = "Manage saved memories",
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = memLabel,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                        if (activeRollingSummary.isNotBlank()) {
+                            Surface(
+                                onClick = { showThreadsSheet = true },
+                                shape = PillShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("rolling_summary_pill")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoStories,
+                                        contentDescription = "View rolling compaction summary",
+                                        tint = semantic.blue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Summary active",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = semantic.blue,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if (activeTimers.isNotEmpty()) {

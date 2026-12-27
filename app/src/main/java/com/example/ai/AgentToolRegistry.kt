@@ -190,7 +190,9 @@ object AgentToolRegistry {
             params = listOf(
                 AgentToolParam("key", "string", "Short identifier for this memory", required = true),
                 AgentToolParam("value", "string", "Information to remember", required = true),
-                AgentToolParam("category", "string", "Optional tag like preference, fact, or project")
+                AgentToolParam("category", "string", "Optional tag like preference, fact, or project"),
+                AgentToolParam("priority", "integer", "Importance score 1-10 (10=critical identity/safety, 5=normal, 1=trivial)"),
+                AgentToolParam("pinned", "boolean", "True to pin so this memory is never truncated")
             )
         ),
         AgentToolSpec(
@@ -297,7 +299,8 @@ object AgentToolRegistry {
         toolName: String,
         args: JsonObject,
         defaultCity: String,
-        nanoStatusLabel: String = "UNKNOWN"
+        nanoStatusLabel: String = "UNKNOWN",
+        nanoEngine: GeminiNanoEngine? = null
     ): AgentToolExecutionResult = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         val key = toolName.trim().lowercase(Locale.US)
@@ -458,11 +461,28 @@ object AgentToolRegistry {
                     val memKey = strArg("key", "name") ?: error("Missing required argument 'key'")
                     val value = strArg("value", "content", "note") ?: error("Missing required argument 'value'")
                     val category = strArg("category") ?: "general"
+                    val existing = BridgeStateHolder.agentMemories.value.firstOrNull {
+                        it.key.equals(memKey, ignoreCase = true)
+                    }
+                    val explicitPriority = intArg("priority", "importance")?.coerceIn(1, 10)
+                    val priority = explicitPriority ?: if (nanoEngine != null) {
+                        AgentOrchestrator.scoreMemoryImportance(
+                            nanoEngine = nanoEngine,
+                            key = memKey,
+                            value = value,
+                            category = category
+                        )
+                    } else {
+                        existing?.priority?.coerceIn(1, 10) ?: 5
+                    }
+                    val pinned = boolArg("pinned", "pin") ?: existing?.pinned ?: false
                     val entry = AgentMemoryEntry(
                         key = memKey,
                         value = value,
                         category = category,
-                        updatedAtMs = System.currentTimeMillis()
+                        updatedAtMs = System.currentTimeMillis(),
+                        priority = priority,
+                        pinned = pinned
                     )
                     BridgeStateHolder.updateMemories(context) { list ->
                         list.filterNot { it.key.equals(memKey, ignoreCase = true) } + entry
@@ -472,16 +492,20 @@ object AgentToolRegistry {
                         put("key", memKey)
                         put("value", value)
                         put("category", category)
-                    } to "Saved memory '$memKey'"
+                        put("priority", priority)
+                        put("pinned", pinned)
+                    } to "Saved memory '$memKey' (P$priority${if (pinned) ", pinned" else ""})"
                 }
 
                 "recall_memory" -> {
                     val q = strArg("query", "key")?.lowercase(Locale.US) ?: error("Missing required argument 'query'")
-                    val matches = BridgeStateHolder.agentMemories.value.filter {
-                        it.key.lowercase(Locale.US).contains(q) ||
-                            it.value.lowercase(Locale.US).contains(q) ||
-                            it.category.lowercase(Locale.US).contains(q)
-                    }
+                    val matches = SystemPromptBuilder.sortedMemories(
+                        BridgeStateHolder.agentMemories.value.filter {
+                            it.key.lowercase(Locale.US).contains(q) ||
+                                it.value.lowercase(Locale.US).contains(q) ||
+                                it.category.lowercase(Locale.US).contains(q)
+                        }
+                    )
                     val obj = buildJsonObject {
                         put("query", q)
                         put("count", matches.size)
@@ -491,6 +515,8 @@ object AgentToolRegistry {
                                     put("key", m.key)
                                     put("value", m.value)
                                     put("category", m.category)
+                                    put("priority", m.priority.coerceIn(1, 10))
+                                    put("pinned", m.pinned)
                                 })
                             }
                         })
@@ -499,7 +525,7 @@ object AgentToolRegistry {
                 }
 
                 "list_memories" -> {
-                    val all = BridgeStateHolder.agentMemories.value
+                    val all = SystemPromptBuilder.sortedMemories(BridgeStateHolder.agentMemories.value)
                     val obj = buildJsonObject {
                         put("count", all.size)
                         put("memories", buildJsonArray {
@@ -508,6 +534,8 @@ object AgentToolRegistry {
                                     put("key", m.key)
                                     put("value", m.value)
                                     put("category", m.category)
+                                    put("priority", m.priority.coerceIn(1, 10))
+                                    put("pinned", m.pinned)
                                 })
                             }
                         })

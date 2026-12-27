@@ -313,20 +313,118 @@ class BotBridgeViewModel(application: Application) : AndroidViewModel(applicatio
         _toastMessage.value = "Cleared saved tasks"
     }
 
-    fun addMemory(key: String, value: String, category: String) {
-        val entry = AgentMemoryEntry(key = key, value = value, category = category, updatedAtMs = System.currentTimeMillis())
+    fun addMemory(
+        key: String,
+        value: String,
+        category: String,
+        priority: Int? = null,
+        pinned: Boolean = false
+    ) {
+        val initialPriority = priority?.coerceIn(1, 10) ?: 5
+        val entry = AgentMemoryEntry(
+            key = key,
+            value = value,
+            category = category,
+            updatedAtMs = System.currentTimeMillis(),
+            priority = initialPriority,
+            pinned = pinned
+        )
         BridgeStateHolder.updateMemories(getApplication()) { list ->
             list.filterNot { it.key.equals(key, ignoreCase = true) } + entry
         }
-        _toastMessage.value = "Saved memory \"$key\""
+        if (priority == null && nanoEngine.state.value is NanoModelState.Available) {
+            _toastMessage.value = "Saved \"$key\" — scoring importance..."
+            viewModelScope.launch {
+                val scored = AgentOrchestrator.scoreMemoryImportance(nanoEngine, key, value, category)
+                BridgeStateHolder.updateMemories(getApplication()) { list ->
+                    list.map {
+                        if (it.key.equals(key, ignoreCase = true)) it.copy(priority = scored) else it
+                    }
+                }
+                _toastMessage.value = "Scored \"$key\" as P$scored/10"
+            }
+        } else {
+            _toastMessage.value = "Saved memory \"$key\" (P$initialPriority)"
+        }
     }
 
-    fun updateMemory(oldKey: String, newKey: String, value: String, category: String) {
-        val entry = AgentMemoryEntry(key = newKey, value = value, category = category, updatedAtMs = System.currentTimeMillis())
+    fun updateMemory(
+        oldKey: String,
+        newKey: String,
+        value: String,
+        category: String,
+        priority: Int? = null,
+        pinned: Boolean = false
+    ) {
+        val existing = BridgeStateHolder.agentMemories.value.firstOrNull {
+            it.key.equals(oldKey, ignoreCase = true)
+        }
+        val initialPriority = priority?.coerceIn(1, 10) ?: existing?.priority?.coerceIn(1, 10) ?: 5
+        val entry = AgentMemoryEntry(
+            key = newKey,
+            value = value,
+            category = category,
+            updatedAtMs = System.currentTimeMillis(),
+            priority = initialPriority,
+            pinned = pinned
+        )
         BridgeStateHolder.updateMemories(getApplication()) { list ->
             list.filterNot { it.key.equals(oldKey, ignoreCase = true) || it.key.equals(newKey, ignoreCase = true) } + entry
         }
-        _toastMessage.value = "Updated memory \"$newKey\""
+        if (priority == null && nanoEngine.state.value is NanoModelState.Available) {
+            viewModelScope.launch {
+                val scored = AgentOrchestrator.scoreMemoryImportance(nanoEngine, newKey, value, category)
+                BridgeStateHolder.updateMemories(getApplication()) { list ->
+                    list.map {
+                        if (it.key.equals(newKey, ignoreCase = true)) it.copy(priority = scored) else it
+                    }
+                }
+                _toastMessage.value = "Updated \"$newKey\" (P$scored/10)"
+            }
+        } else {
+            _toastMessage.value = "Updated memory \"$newKey\""
+        }
+    }
+
+    fun toggleMemoryPinned(key: String) {
+        var nowPinned = false
+        BridgeStateHolder.updateMemories(getApplication()) { list ->
+            list.map {
+                if (it.key.equals(key, ignoreCase = true)) {
+                    nowPinned = !it.pinned
+                    it.copy(pinned = nowPinned)
+                } else it
+            }
+        }
+        _toastMessage.value = if (nowPinned) "Pinned \"$key\"" else "Unpinned \"$key\""
+    }
+
+    fun rescoreAllMemories() {
+        val snapshot = BridgeStateHolder.agentMemories.value
+        if (snapshot.isEmpty()) return
+        if (nanoEngine.state.value !is NanoModelState.Available) {
+            _toastMessage.value = "Gemini Nano unavailable for auto-scoring"
+            return
+        }
+        _toastMessage.value = "Scoring ${snapshot.size} memor(y/ies)..."
+        viewModelScope.launch {
+            val scores = mutableMapOf<String, Int>()
+            for (entry in snapshot) {
+                scores[entry.key.lowercase()] = AgentOrchestrator.scoreMemoryImportance(
+                    nanoEngine = nanoEngine,
+                    key = entry.key,
+                    value = entry.value,
+                    category = entry.category
+                )
+            }
+            BridgeStateHolder.updateMemories(getApplication()) { list ->
+                list.map { item ->
+                    val s = scores[item.key.lowercase()]
+                    if (s != null) item.copy(priority = s) else item
+                }
+            }
+            _toastMessage.value = "Updated importance scores for ${scores.size} memor(y/ies)"
+        }
     }
 
     fun deleteMemory(key: String) {

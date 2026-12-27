@@ -20,11 +20,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
@@ -41,12 +43,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +68,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ai.AgentOrchestrator
+import com.example.ai.SystemPromptBuilder
 import com.example.data.AgentMemoryEntry
 import com.example.data.AgentTask
 import com.example.data.ConversationThreadMeta
@@ -210,6 +216,24 @@ fun ThreadsAndExportSheet(
                             .height(6.dp)
                             .clip(PillShape)
                     )
+                    val activeSummary = threads.firstOrNull { it.id == activeThreadId }?.rollingSummary.orEmpty()
+                    if (activeSummary.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "ROLLING SUMMARY",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = semantic.blue
+                        )
+                        Text(
+                            text = activeSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -326,8 +350,10 @@ fun MemoryTasksManagerSheet(
     memories: List<AgentMemoryEntry>,
     tasks: List<AgentTask>,
     onDismiss: () -> Unit,
-    onAddMemory: (key: String, value: String, category: String) -> Unit,
-    onUpdateMemory: (oldKey: String, newKey: String, value: String, category: String) -> Unit,
+    onAddMemory: (key: String, value: String, category: String, priority: Int?, pinned: Boolean) -> Unit,
+    onUpdateMemory: (oldKey: String, newKey: String, value: String, category: String, priority: Int?, pinned: Boolean) -> Unit,
+    onToggleMemoryPinned: (key: String) -> Unit = {},
+    onRescoreAllMemories: () -> Unit = {},
     onDeleteMemory: (key: String) -> Unit,
     onAddTask: (title: String, due: String) -> Unit,
     onUpdateTask: (id: String, title: String, due: String) -> Unit,
@@ -349,6 +375,9 @@ fun MemoryTasksManagerSheet(
         var keyDraft by remember(current) { mutableStateOf(current?.key.orEmpty()) }
         var valDraft by remember(current) { mutableStateOf(current?.value.orEmpty()) }
         var catDraft by remember(current) { mutableStateOf(current?.category ?: "general") }
+        var pinnedDraft by remember(current) { mutableStateOf(current?.pinned ?: false) }
+        var autoScore by remember(current) { mutableStateOf(true) }
+        var prioritySlider by remember(current) { mutableFloatStateOf((current?.priority ?: 5).coerceIn(1, 10).toFloat()) }
         AlertDialog(
             onDismissRequest = {
                 showAddMemory = false
@@ -384,16 +413,79 @@ fun MemoryTasksManagerSheet(
                         shape = ExpressiveInnerShape,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Pin to prompt", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Never truncated when memories grow",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = pinnedDraft,
+                            onCheckedChange = { pinnedDraft = it },
+                            modifier = Modifier.testTag("memory_pin_switch")
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = autoScore,
+                            onClick = { autoScore = true },
+                            label = { Text("Auto score (AI)") },
+                            shape = PillShape,
+                            border = null,
+                            modifier = Modifier.height(48.dp)
+                        )
+                        FilterChip(
+                            selected = !autoScore,
+                            onClick = { autoScore = false },
+                            label = { Text("Manual P${prioritySlider.toInt()}") },
+                            shape = PillShape,
+                            border = null,
+                            modifier = Modifier.height(48.dp)
+                        )
+                    }
+                    if (!autoScore) {
+                        Slider(
+                            value = prioritySlider,
+                            onValueChange = { prioritySlider = it },
+                            valueRange = 1f..10f,
+                            steps = 8,
+                            modifier = Modifier.fillMaxWidth().testTag("memory_priority_slider")
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         if (keyDraft.isNotBlank() && valDraft.isNotBlank()) {
+                            val chosenPriority = if (autoScore) null else prioritySlider.toInt().coerceIn(1, 10)
                             if (current == null) {
-                                onAddMemory(keyDraft.trim(), valDraft.trim(), catDraft.trim().ifBlank { "general" })
+                                onAddMemory(
+                                    keyDraft.trim(),
+                                    valDraft.trim(),
+                                    catDraft.trim().ifBlank { "general" },
+                                    chosenPriority,
+                                    pinnedDraft
+                                )
                             } else {
-                                onUpdateMemory(current.key, keyDraft.trim(), valDraft.trim(), catDraft.trim().ifBlank { "general" })
+                                onUpdateMemory(
+                                    current.key,
+                                    keyDraft.trim(),
+                                    valDraft.trim(),
+                                    catDraft.trim().ifBlank { "general" },
+                                    chosenPriority,
+                                    pinnedDraft
+                                )
                             }
                         }
                         showAddMemory = false
@@ -468,7 +560,8 @@ fun MemoryTasksManagerSheet(
 
     val q = searchQuery.trim().lowercase()
     val filteredMemories = remember(memories, q) {
-        if (q.isEmpty()) memories else memories.filter {
+        val sorted = SystemPromptBuilder.sortedMemories(memories)
+        if (q.isEmpty()) sorted else sorted.filter {
             it.key.lowercase().contains(q) || it.value.lowercase().contains(q) || it.category.lowercase().contains(q)
         }
     }
@@ -513,31 +606,51 @@ fun MemoryTasksManagerSheet(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    label = { Text("Memories (${memories.size})") },
-                    shape = PillShape,
-                    border = null,
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    ),
-                    modifier = Modifier.height(48.dp).testTag("manager_tab_memories")
-                )
-                FilterChip(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    label = { Text("Tasks (${tasks.size})") },
-                    shape = PillShape,
-                    border = null,
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    ),
-                    modifier = Modifier.height(48.dp).testTag("manager_tab_tasks")
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        label = { Text("Memories (${memories.size})") },
+                        shape = PillShape,
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
+                        modifier = Modifier.height(48.dp).testTag("manager_tab_memories")
+                    )
+                    FilterChip(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        label = { Text("Tasks (${tasks.size})") },
+                        shape = PillShape,
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
+                        modifier = Modifier.height(48.dp).testTag("manager_tab_tasks")
+                    )
+                }
+                if (selectedTab == 0 && memories.isNotEmpty()) {
+                    FilledTonalButton(
+                        onClick = onRescoreAllMemories,
+                        shape = PillShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("rescore_memories_button")
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Score", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
 
             OutlinedTextField(
@@ -583,13 +696,25 @@ fun MemoryTasksManagerSheet(
                         }
                     } else {
                         items(items = filteredMemories, key = { it.key }) { entry ->
+                            val prio = entry.priority.coerceIn(1, 10)
+                            val prioBg = when {
+                                entry.pinned -> MaterialTheme.colorScheme.primaryContainer
+                                prio >= 8 -> semantic.amber.copy(alpha = 0.22f)
+                                prio >= 5 -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            }
+                            val prioFg = when {
+                                entry.pinned -> MaterialTheme.colorScheme.onPrimaryContainer
+                                prio >= 8 -> semantic.amber
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                             Surface(
                                 shape = RoundedCornerShape(20.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainer,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    modifier = Modifier.padding(start = 14.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
@@ -602,18 +727,39 @@ fun MemoryTasksManagerSheet(
                                                 fontFamily = JetBrainsMonoFontFamily,
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.primary
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
                                             )
                                             ExpressivePillBadge(
-                                                text = entry.category,
-                                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                                text = "P$prio",
+                                                containerColor = prioBg,
+                                                contentColor = prioFg
                                             )
+                                            if (!entry.category.equals("general", ignoreCase = true)) {
+                                                ExpressivePillBadge(
+                                                    text = entry.category,
+                                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
                                         }
                                         Text(
                                             text = entry.value,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onToggleMemoryPinned(entry.key) },
+                                        modifier = Modifier.testTag("pin_memory_${entry.key}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PushPin,
+                                            contentDescription = if (entry.pinned) "Unpin memory" else "Pin memory",
+                                            tint = if (entry.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                     IconButton(onClick = { editingMemory = entry }) {

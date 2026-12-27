@@ -172,14 +172,41 @@ object BridgeStateHolder {
         }
     }
 
+    fun getActiveThreadMeta(): ConversationThreadMeta? {
+        val activeId = _activeThreadId.value
+        return _threads.value.firstOrNull { it.id == activeId }
+    }
+
+    fun updateThreadRollingSummary(
+        context: Context,
+        threadId: String,
+        summary: String,
+        summarizedUpToTurnCount: Int
+    ) {
+        val store = ensureStoreInitialized(context)
+        val cleanSummary = summary.trim().take(700)
+        val updated = _threads.value.map { meta ->
+            if (meta.id == threadId) {
+                meta.copy(
+                    rollingSummary = cleanSummary,
+                    summarizedUpToTurnCount = summarizedUpToTurnCount.coerceAtLeast(0)
+                )
+            } else meta
+        }
+        _threads.value = updated
+        recomputeContextTokens()
+        store.saveThreadsMetaAsync(updated)
+    }
+
     fun recomputeContextTokens(turns: List<ChatTurn> = _conversationTurns.value) {
         val recent = turns.takeLast(10)
         val memoryChars = SystemPromptBuilder.memoriesBlock(_agentMemories.value).length
+        val summaryChars = SystemPromptBuilder.rollingSummaryBlock(getActiveThreadMeta()?.rollingSummary.orEmpty()).length
         val chars = recent.sumOf { t ->
             t.text.length + (t.toolCall?.argumentsJson?.length ?: 0) + (t.toolCall?.resultJson?.length ?: 0)
         }
         // Rough 4 chars/token estimate for display meter against Nano's practical prompt budget
-        _contextTokensUsed.value = ((chars + memoryChars + 900) / 4).coerceAtLeast(0)
+        _contextTokensUsed.value = ((chars + memoryChars + summaryChars + 900) / 4).coerceAtLeast(0)
     }
 
     fun createNewThread(context: Context, title: String? = null): ConversationThreadMeta {
@@ -327,9 +354,15 @@ object BridgeStateHolder {
 
     fun clearConversation(context: Context) {
         val store = ensureStoreInitialized(context)
+        val activeId = _activeThreadId.value
+        val updatedThreads = _threads.value.map { meta ->
+            if (meta.id == activeId) meta.copy(rollingSummary = "", summarizedUpToTurnCount = 0) else meta
+        }
+        _threads.value = updatedThreads
         _conversationTurns.value = emptyList()
         recomputeContextTokens(emptyList())
-        store.saveThreadTurnsAsync(_activeThreadId.value, emptyList())
+        store.saveThreadsMetaAsync(updatedThreads)
+        store.saveThreadTurnsAsync(activeId, emptyList())
         syncActiveThreadMeta(store, emptyList())
     }
 

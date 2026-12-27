@@ -13,19 +13,28 @@ import java.util.Locale
 object SystemPromptBuilder {
 
     const val DEFAULT_MAX_MEMORY_CHARS = 1400
+    const val DEFAULT_MAX_SUMMARY_CHARS = 700
 
     private val DATE_TIME_FMT = DateTimeFormatter.ofPattern(
         "EEEE, MMMM d, yyyy 'at' h:mm a z",
         Locale.US
     )
 
+    fun sortedMemories(memories: List<AgentMemoryEntry>): List<AgentMemoryEntry> {
+        return memories.sortedWith(
+            compareByDescending<AgentMemoryEntry> { it.pinned }
+                .thenByDescending { it.priority.coerceIn(1, 10) }
+                .thenByDescending { it.updatedAtMs }
+        )
+    }
+
     fun memoriesBlock(
         memories: List<AgentMemoryEntry>,
         maxChars: Int = DEFAULT_MAX_MEMORY_CHARS
     ): String {
         if (memories.isEmpty()) return ""
-        val sorted = memories.sortedByDescending { it.updatedAtMs }
-        val header = "[Saved Memories — Always Remember]\nUse these persistent facts about the user throughout the conversation:\n"
+        val sorted = sortedMemories(memories)
+        val header = "[Saved Memories — Always Remember]\nUse these persistent facts about the user (P10=critical, P1=minor; pinned memories never truncate):\n"
         val body = StringBuilder()
         var included = 0
         for (entry in sorted) {
@@ -33,12 +42,17 @@ object SystemPromptBuilder {
             val value = entry.value.trim()
             if (key.isEmpty() || value.isEmpty()) continue
             val cat = entry.category.trim()
-            val line = if (cat.isEmpty() || cat.equals("general", ignoreCase = true)) {
-                "- $key: $value\n"
-            } else {
-                "- [$cat] $key: $value\n"
+            val prio = entry.priority.coerceIn(1, 10)
+            val tags = buildString {
+                if (entry.pinned) append("[PIN]")
+                append("[P$prio]")
+                if (cat.isNotEmpty() && !cat.equals("general", ignoreCase = true)) {
+                    append("[$cat]")
+                }
             }
-            if (header.length + body.length + line.length > maxChars && included > 0) {
+            val line = "- $tags $key: $value\n"
+            // Never truncate pinned memories; only enforce maxChars on non-pinned entries
+            if (!entry.pinned && header.length + body.length + line.length > maxChars && included > 0) {
                 break
             }
             body.append(line)
@@ -50,9 +64,19 @@ object SystemPromptBuilder {
             append(header)
             append(body)
             if (omitted > 0) {
-                append("- (+$omitted more saved; call list_memories to inspect all)\n")
+                append("- (+$omitted lower-priority saved; call list_memories to inspect all)\n")
             }
         }.trimEnd()
+    }
+
+    fun rollingSummaryBlock(
+        summary: String,
+        maxChars: Int = DEFAULT_MAX_SUMMARY_CHARS
+    ): String {
+        val clean = summary.trim()
+        if (clean.isEmpty()) return ""
+        val clipped = if (clean.length > maxChars) clean.take(maxChars - 3).trimEnd() + "..." else clean
+        return "[Earlier Conversation Summary]\n$clipped"
     }
 
     fun liveContextBlock(defaultCity: String = ""): String {
@@ -93,14 +117,20 @@ object SystemPromptBuilder {
         defaultCity: String = "",
         includeTools: Boolean = true,
         nativeTools: Boolean = false,
-        memories: List<AgentMemoryEntry> = emptyList()
+        memories: List<AgentMemoryEntry> = emptyList(),
+        rollingSummary: String = ""
     ): String {
         val memBlock = memoriesBlock(memories)
+        val summaryBlock = rollingSummaryBlock(rollingSummary)
         return buildString {
             append(basePrompt.trim())
             if (memBlock.isNotBlank()) {
                 append("\n\n")
                 append(memBlock)
+            }
+            if (summaryBlock.isNotBlank()) {
+                append("\n\n")
+                append(summaryBlock)
             }
             append("\n\n")
             append(liveContextBlock(defaultCity))

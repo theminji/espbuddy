@@ -266,7 +266,9 @@ data class AgentMemoryEntry(
     val key: String,
     val value: String,
     val category: String = "general",
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val priority: Int = 5,
+    val pinned: Boolean = false
 )
 
 @Serializable
@@ -332,7 +334,9 @@ data class ConversationThreadMeta(
     val turnCount: Int = 0,
     val toolCallCount: Int = 0,
     val updatedAtMs: Long = System.currentTimeMillis(),
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val rollingSummary: String = "",
+    val summarizedUpToTurnCount: Int = 0
 )
 
 data class ActiveTimer(

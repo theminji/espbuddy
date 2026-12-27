@@ -62,6 +62,9 @@ object AgentOrchestrator {
 
     private const val MAX_TOOL_ITERATIONS = 5
     private const val MAX_CONTEXT_TURNS = 10
+    private const val COMPACTION_FIRST_BATCH = 2
+    private const val COMPACTION_BATCH_SIZE = 4
+    private const val MAX_DROPPED_TRANSCRIPT_CHARS = 1800
     const val MAX_PROMPT_CHARS = 9000
     const val MAX_TOOL_RESULT_CHARS = 900
     const val ESTIMATED_BUDGET_TOKENS = 2600
@@ -71,10 +74,104 @@ object AgentOrchestrator {
     fun estimateContextTokens(turns: List<ChatTurn> = BridgeStateHolder.conversationTurns.value): Int {
         val recent = turns.takeLast(MAX_CONTEXT_TURNS)
         val memoryChars = SystemPromptBuilder.memoriesBlock(BridgeStateHolder.agentMemories.value).length
+        val summaryChars = SystemPromptBuilder.rollingSummaryBlock(
+            BridgeStateHolder.getActiveThreadMeta()?.rollingSummary.orEmpty()
+        ).length
         val chars = recent.sumOf { t ->
             t.text.length + (t.toolCall?.argumentsJson?.length ?: 0) + (t.toolCall?.resultJson?.length ?: 0)
         }
-        return ((chars + memoryChars + 900) / 4).coerceAtLeast(0)
+        return ((chars + memoryChars + summaryChars + 900) / 4).coerceAtLeast(0)
+    }
+
+    /**
+     * Uses Gemini Nano to assign a 1-10 importance score for a saved memory so high-priority
+     * facts stay inside the prompt budget even as the memory list grows.
+     */
+    suspend fun scoreMemoryImportance(
+        nanoEngine: GeminiNanoEngine,
+        key: String,
+        value: String,
+        category: String = "general"
+    ): Int {
+        if (nanoEngine.state.value !is NanoModelState.Available) return 5
+        val prompt = buildString {
+            appendLine("Rate the long-term importance of remembering this user memory on a scale of 1 to 10.")
+            appendLine("9-10: identity, name, allergies, safety, medical, core permanent facts.")
+            appendLine("6-8: ongoing projects, routines, strong preferences, key relationships, devices.")
+            appendLine("3-5: helpful general facts or casual preferences.")
+            appendLine("1-2: temporary or minor trivia.")
+            appendLine("Memory: [$category] $key: $value")
+            append("Reply with ONLY a single integer from 1 to 10.")
+        }
+        return runCatching {
+            val raw = nanoEngine.generateRawPrompt(prompt, temperature = 0.0f, maxTokens = 8)
+            Regex("\\b(10|[1-9])\\b").find(raw)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 10) ?: 5
+        }.getOrDefault(5)
+    }
+
+    private suspend fun maybeCompactRollingSummary(
+        appContext: Context,
+        nanoEngine: GeminiNanoEngine
+    ): String {
+        val meta = BridgeStateHolder.getActiveThreadMeta() ?: return ""
+        val all = BridgeStateHolder.conversationTurns.value
+        val candidate = if (all.lastOrNull()?.role == ChatTurn.Role.USER) all.dropLast(1) else all
+        val overflowCount = (candidate.size - MAX_CONTEXT_TURNS).coerceAtLeast(0)
+        if (overflowCount <= 0) return meta.rollingSummary
+
+        val prevCount = if (meta.summarizedUpToTurnCount <= overflowCount) {
+            meta.summarizedUpToTurnCount
+        } else {
+            // Conversation list was trimmed by MAX_CONVERSATION_TURNS cap; keep existing summary without failing
+            return meta.rollingSummary
+        }
+
+        val threshold = if (meta.rollingSummary.isBlank()) COMPACTION_FIRST_BATCH else COMPACTION_BATCH_SIZE
+        val delta = overflowCount - prevCount
+        if (delta < threshold) return meta.rollingSummary
+
+        val droppedSlice = candidate.subList(prevCount, overflowCount)
+        val transcript = buildString {
+            for (turn in droppedSlice) {
+                val line = when (turn.role) {
+                    ChatTurn.Role.USER -> "User: ${turn.text.take(220)}"
+                    ChatTurn.Role.ROBOT -> "Assistant: ${turn.text.take(220)}"
+                    ChatTurn.Role.TOOL_CALL -> "Tool(${turn.toolCall?.toolName ?: "tool"})"
+                    ChatTurn.Role.TOOL_RESULT -> "Result: ${(turn.toolCall?.summary ?: turn.text).take(140)}"
+                    ChatTurn.Role.SYSTEM -> "Note: ${turn.text.take(120)}"
+                }
+                if (length + line.length + 1 > MAX_DROPPED_TRANSCRIPT_CHARS) break
+                appendLine(line)
+            }
+        }.trim()
+        if (transcript.isEmpty()) return meta.rollingSummary
+
+        val summaryPrompt = buildString {
+            appendLine("Update this compact rolling summary of an ongoing conversation.")
+            appendLine("Keep key decisions, names, ongoing topics, facts learned, and open questions.")
+            appendLine("Write 2-4 concise plain-text sentences (under 90 words). No bullet points, no markdown, no JSON.")
+            if (meta.rollingSummary.isNotBlank()) {
+                appendLine()
+                appendLine("[Previous Summary]")
+                appendLine(meta.rollingSummary)
+            }
+            appendLine()
+            appendLine("[Newly Archived Turns]")
+            appendLine(transcript)
+            append("\nUpdated Summary:")
+        }
+
+        val generated = runCatching {
+            cleanFinalSpokenReply(nanoEngine.generateRawPrompt(summaryPrompt, temperature = 0.2f, maxTokens = 140))
+        }.getOrNull().orEmpty()
+
+        return if (generated.isNotBlank()) {
+            val clipped = generated.take(SystemPromptBuilder.DEFAULT_MAX_SUMMARY_CHARS)
+            BridgeStateHolder.updateThreadRollingSummary(appContext, meta.id, clipped, overflowCount)
+            clipped
+        } else {
+            meta.rollingSummary
+        }
     }
 
     suspend fun run(
@@ -153,6 +250,7 @@ object AgentOrchestrator {
 
         val basePrompt = matchedPreset?.systemPrompt ?: settings.robotPersona
         val useNativeFc = settings.toolsEnabled && nanoEngine.supportsFunctionCalling()
+        val rollingSummary = maybeCompactRollingSummary(appContext, nanoEngine)
 
         return try {
             if (useNativeFc) {
@@ -161,6 +259,7 @@ object AgentOrchestrator {
                     nanoEngine = nanoEngine,
                     settings = settings,
                     basePrompt = basePrompt,
+                    rollingSummary = rollingSummary,
                     userText = trimmed,
                     source = source,
                     matchedPreset = matchedPreset,
@@ -174,6 +273,7 @@ object AgentOrchestrator {
                     nanoEngine = nanoEngine,
                     settings = settings,
                     basePrompt = basePrompt,
+                    rollingSummary = rollingSummary,
                     userText = trimmed,
                     source = source,
                     matchedPreset = matchedPreset,
@@ -202,6 +302,7 @@ object AgentOrchestrator {
         nanoEngine: GeminiNanoEngine,
         settings: BotSettings,
         basePrompt: String,
+        rollingSummary: String,
         userText: String,
         source: String,
         matchedPreset: SavedVoicePreset?,
@@ -216,7 +317,8 @@ object AgentOrchestrator {
                 defaultCity = settings.defaultCity,
                 includeTools = true,
                 nativeTools = true,
-                memories = BridgeStateHolder.agentMemories.value
+                memories = BridgeStateHolder.agentMemories.value,
+                rollingSummary = BridgeStateHolder.getActiveThreadMeta()?.rollingSummary ?: rollingSummary
             )
             return "$sys\n\n$initialUserSuffix"
         }
@@ -254,7 +356,8 @@ object AgentOrchestrator {
                     toolName = call.name,
                     args = argsJson,
                     defaultCity = settings.defaultCity,
-                    nanoStatusLabel = nanoEngine.statusCodeLabel()
+                    nanoStatusLabel = nanoEngine.statusCodeLabel(),
+                    nanoEngine = nanoEngine
                 )
                 val record = ToolCallRecord(
                     id = UUID.randomUUID().toString().take(8),
@@ -335,6 +438,7 @@ object AgentOrchestrator {
         nanoEngine: GeminiNanoEngine,
         settings: BotSettings,
         basePrompt: String,
+        rollingSummary: String,
         userText: String,
         source: String,
         matchedPreset: SavedVoicePreset?,
@@ -342,12 +446,14 @@ object AgentOrchestrator {
         onToolEvent: (ToolCallRecord) -> Unit,
         onFinalStreamChunk: ((String) -> Unit)?
     ): AgentRunResult {
+        var activeSummary = BridgeStateHolder.getActiveThreadMeta()?.rollingSummary ?: rollingSummary
         var activeSystemPrompt = SystemPromptBuilder.buildEffectivePrompt(
             basePrompt = basePrompt,
             defaultCity = settings.defaultCity,
             includeTools = settings.toolsEnabled,
             nativeTools = false,
-            memories = BridgeStateHolder.agentMemories.value
+            memories = BridgeStateHolder.agentMemories.value,
+            rollingSummary = activeSummary
         )
 
         val scratchpad = StringBuilder()
@@ -383,13 +489,15 @@ object AgentOrchestrator {
         for (step in 1..MAX_TOOL_ITERATIONS) {
             val didCompact = trimScratchpad(scratchpad, MAX_PROMPT_CHARS - activeSystemPrompt.length - 400)
             if (didCompact) {
-                // Reload latest saved memories right at the beginning after compaction
+                // Reload latest saved memories + rolling summary right at the beginning after compaction
+                activeSummary = BridgeStateHolder.getActiveThreadMeta()?.rollingSummary ?: activeSummary
                 activeSystemPrompt = SystemPromptBuilder.buildEffectivePrompt(
                     basePrompt = basePrompt,
                     defaultCity = settings.defaultCity,
                     includeTools = settings.toolsEnabled,
                     nativeTools = false,
-                    memories = BridgeStateHolder.agentMemories.value
+                    memories = BridgeStateHolder.agentMemories.value,
+                    rollingSummary = activeSummary
                 )
             }
             val prompt = buildString {
@@ -440,7 +548,8 @@ object AgentOrchestrator {
                 toolName = parsedCall.name,
                 args = parsedCall.args,
                 defaultCity = settings.defaultCity,
-                nanoStatusLabel = nanoEngine.statusCodeLabel()
+                nanoStatusLabel = nanoEngine.statusCodeLabel(),
+                nanoEngine = nanoEngine
             )
             val record = ToolCallRecord(
                 id = UUID.randomUUID().toString().take(8),
@@ -465,7 +574,8 @@ object AgentOrchestrator {
                     defaultCity = settings.defaultCity,
                     includeTools = settings.toolsEnabled,
                     nativeTools = false,
-                    memories = BridgeStateHolder.agentMemories.value
+                    memories = BridgeStateHolder.agentMemories.value,
+                    rollingSummary = activeSummary
                 )
             }
         }
@@ -473,11 +583,16 @@ object AgentOrchestrator {
         // If the loop exhausted max tool iterations without plain text, run one final synthesis pass
         if (finalText.isBlank()) {
             val memBlock = SystemPromptBuilder.memoriesBlock(BridgeStateHolder.agentMemories.value)
+            val summaryBlock = SystemPromptBuilder.rollingSummaryBlock(activeSummary)
             val synthesisPrompt = buildString {
                 appendLine(basePrompt.trim())
                 if (memBlock.isNotBlank()) {
                     appendLine()
                     appendLine(memBlock)
+                }
+                if (summaryBlock.isNotBlank()) {
+                    appendLine()
+                    appendLine(summaryBlock)
                 }
                 appendLine()
                 appendLine(SystemPromptBuilder.liveContextBlock(settings.defaultCity))
@@ -565,8 +680,8 @@ object AgentOrchestrator {
                 ChatTurn.Role.SYSTEM -> "System: ${turn.text.take(180)}"
             }
         }
-        return if (wasCompacted && BridgeStateHolder.agentMemories.value.isNotEmpty()) {
-            "[Earlier turns compacted; saved memories reloaded above]\n$formatted"
+        return if (wasCompacted && (BridgeStateHolder.agentMemories.value.isNotEmpty() || BridgeStateHolder.getActiveThreadMeta()?.rollingSummary?.isNotBlank() == true)) {
+            "[Earlier turns compacted into summary; saved memories & rolling summary loaded above]\n$formatted"
         } else {
             formatted
         }
