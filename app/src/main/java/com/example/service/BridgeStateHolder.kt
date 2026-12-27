@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.content.Context
+import com.example.ai.SystemPromptBuilder
 import com.example.audio.ProcessedRobotAudio
 import com.example.audio.VoskAsrEngine
 import com.example.ble.BleUiState
@@ -172,12 +173,13 @@ object BridgeStateHolder {
     }
 
     fun recomputeContextTokens(turns: List<ChatTurn> = _conversationTurns.value) {
-        val recent = turns.takeLast(12)
+        val recent = turns.takeLast(10)
+        val memoryChars = SystemPromptBuilder.memoriesBlock(_agentMemories.value).length
         val chars = recent.sumOf { t ->
             t.text.length + (t.toolCall?.argumentsJson?.length ?: 0) + (t.toolCall?.resultJson?.length ?: 0)
         }
         // Rough 4 chars/token estimate for display meter against Nano's practical prompt budget
-        _contextTokensUsed.value = ((chars + 900) / 4).coerceAtLeast(0)
+        _contextTokensUsed.value = ((chars + memoryChars + 900) / 4).coerceAtLeast(0)
     }
 
     fun createNewThread(context: Context, title: String? = null): ConversationThreadMeta {
@@ -335,6 +337,7 @@ object BridgeStateHolder {
         val store = ensureStoreInitialized(context)
         val updated = transform(_agentMemories.value)
         _agentMemories.value = updated
+        recomputeContextTokens()
         store.saveMemories(updated)
         return updated
     }
@@ -342,6 +345,7 @@ object BridgeStateHolder {
     fun clearMemories(context: Context) {
         val store = ensureStoreInitialized(context)
         _agentMemories.value = emptyList()
+        recomputeContextTokens()
         store.clearMemories()
     }
 

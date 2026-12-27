@@ -70,10 +70,11 @@ object AgentOrchestrator {
 
     fun estimateContextTokens(turns: List<ChatTurn> = BridgeStateHolder.conversationTurns.value): Int {
         val recent = turns.takeLast(MAX_CONTEXT_TURNS)
+        val memoryChars = SystemPromptBuilder.memoriesBlock(BridgeStateHolder.agentMemories.value).length
         val chars = recent.sumOf { t ->
             t.text.length + (t.toolCall?.argumentsJson?.length ?: 0) + (t.toolCall?.resultJson?.length ?: 0)
         }
-        return ((chars + 900) / 4).coerceAtLeast(0)
+        return ((chars + memoryChars + 900) / 4).coerceAtLeast(0)
     }
 
     suspend fun run(
@@ -208,16 +209,21 @@ object AgentOrchestrator {
         onToolEvent: (ToolCallRecord) -> Unit,
         onFinalStreamChunk: ((String) -> Unit)?
     ): AgentRunResult {
-        val systemPrompt = SystemPromptBuilder.buildEffectivePrompt(
-            basePrompt = basePrompt,
-            defaultCity = settings.defaultCity,
-            includeTools = true,
-            nativeTools = true
-        )
+        val initialUserSuffix = "Conversation context:\n${buildCompactHistoryContext(excludeLastUser = true)}\nUser request: $userText"
+        fun buildInitialNativePrompt(): String {
+            val sys = SystemPromptBuilder.buildEffectivePrompt(
+                basePrompt = basePrompt,
+                defaultCity = settings.defaultCity,
+                includeTools = true,
+                nativeTools = true,
+                memories = BridgeStateHolder.agentMemories.value
+            )
+            return "$sys\n\n$initialUserSuffix"
+        }
         val declarations = AgentToolRegistry.mlKitDeclarations()
         val history = mutableListOf<Content>()
         history.add(content(Content.Role.USER) {
-            addPart(TextPart("$systemPrompt\n\nConversation context:\n${buildCompactHistoryContext(excludeLastUser = true)}\nUser request: $userText"))
+            addPart(TextPart(buildInitialNativePrompt()))
         })
 
         val toolRecords = mutableListOf<ToolCallRecord>()
@@ -279,7 +285,16 @@ object AgentOrchestrator {
                 )
             }
 
-            trimNativeHistory(history)
+            val memoriesChanged = toolRecords.any {
+                it.toolName == "save_memory" || it.toolName == "delete_memory"
+            }
+            val didCompact = trimNativeHistory(history)
+            if (didCompact || memoriesChanged) {
+                // Reload latest saved memories right at the beginning after compaction or memory edits
+                history[0] = content(Content.Role.USER) {
+                    addPart(TextPart(buildInitialNativePrompt()))
+                }
+            }
 
             history.add(content(Content.Role.USER) {
                 for (part in responseParts) {
@@ -289,7 +304,10 @@ object AgentOrchestrator {
         }
 
         if (finalText.isBlank() && toolRecords.isNotEmpty()) {
-            // Ask model one clean synthesis turn without tools
+            // Reload memories at the beginning before final synthesis turn
+            history[0] = content(Content.Role.USER) {
+                addPart(TextPart(buildInitialNativePrompt()))
+            }
             history.add(content(Content.Role.USER) {
                 addPart(TextPart("Now give a concise plain-text final answer for the user using those tool results."))
             })
@@ -324,11 +342,12 @@ object AgentOrchestrator {
         onToolEvent: (ToolCallRecord) -> Unit,
         onFinalStreamChunk: ((String) -> Unit)?
     ): AgentRunResult {
-        val systemPrompt = SystemPromptBuilder.buildEffectivePrompt(
+        var activeSystemPrompt = SystemPromptBuilder.buildEffectivePrompt(
             basePrompt = basePrompt,
             defaultCity = settings.defaultCity,
             includeTools = settings.toolsEnabled,
-            nativeTools = false
+            nativeTools = false,
+            memories = BridgeStateHolder.agentMemories.value
         )
 
         val scratchpad = StringBuilder()
@@ -343,7 +362,7 @@ object AgentOrchestrator {
         var finalText = ""
 
         if (!settings.toolsEnabled) {
-            val prompt = "$systemPrompt\n\n$scratchpad\nAssistant:"
+            val prompt = "$activeSystemPrompt\n\n$scratchpad\nAssistant:"
             finalText = if (onFinalStreamChunk != null) {
                 nanoEngine.generatePromptStreaming(prompt) { partial ->
                     onFinalStreamChunk(partial)
@@ -362,9 +381,19 @@ object AgentOrchestrator {
         }
 
         for (step in 1..MAX_TOOL_ITERATIONS) {
-            trimScratchpad(scratchpad, MAX_PROMPT_CHARS - systemPrompt.length - 400)
+            val didCompact = trimScratchpad(scratchpad, MAX_PROMPT_CHARS - activeSystemPrompt.length - 400)
+            if (didCompact) {
+                // Reload latest saved memories right at the beginning after compaction
+                activeSystemPrompt = SystemPromptBuilder.buildEffectivePrompt(
+                    basePrompt = basePrompt,
+                    defaultCity = settings.defaultCity,
+                    includeTools = settings.toolsEnabled,
+                    nativeTools = false,
+                    memories = BridgeStateHolder.agentMemories.value
+                )
+            }
             val prompt = buildString {
-                appendLine(systemPrompt)
+                appendLine(activeSystemPrompt)
                 appendLine()
                 append(scratchpad)
                 append("\nAssistant:")
@@ -430,12 +459,26 @@ object AgentOrchestrator {
             val compactResult = summarizeToolResult(exec.toolName, exec.resultJson.toString(), exec.summary)
             scratchpad.appendLine("""Assistant: {"tool":"${exec.toolName}","args":${parsedCall.args}}""")
             scratchpad.appendLine("""[Tool Result for ${exec.toolName}]: $compactResult""")
+            if (exec.toolName == "save_memory" || exec.toolName == "delete_memory") {
+                activeSystemPrompt = SystemPromptBuilder.buildEffectivePrompt(
+                    basePrompt = basePrompt,
+                    defaultCity = settings.defaultCity,
+                    includeTools = settings.toolsEnabled,
+                    nativeTools = false,
+                    memories = BridgeStateHolder.agentMemories.value
+                )
+            }
         }
 
         // If the loop exhausted max tool iterations without plain text, run one final synthesis pass
         if (finalText.isBlank()) {
+            val memBlock = SystemPromptBuilder.memoriesBlock(BridgeStateHolder.agentMemories.value)
             val synthesisPrompt = buildString {
                 appendLine(basePrompt.trim())
+                if (memBlock.isNotBlank()) {
+                    appendLine()
+                    appendLine(memBlock)
+                }
                 appendLine()
                 appendLine(SystemPromptBuilder.liveContextBlock(settings.defaultCity))
                 appendLine()
@@ -497,13 +540,15 @@ object AgentOrchestrator {
 
     private fun buildCompactHistoryContext(excludeLastUser: Boolean): String {
         val all = BridgeStateHolder.conversationTurns.value
-        val slice = if (excludeLastUser && all.lastOrNull()?.role == ChatTurn.Role.USER) {
+        val candidate = if (excludeLastUser && all.lastOrNull()?.role == ChatTurn.Role.USER) {
             all.dropLast(1)
         } else {
             all
-        }.takeLast(MAX_CONTEXT_TURNS)
+        }
+        val wasCompacted = candidate.size > MAX_CONTEXT_TURNS
+        val slice = candidate.takeLast(MAX_CONTEXT_TURNS)
 
-        return slice.joinToString("\n") { turn ->
+        val formatted = slice.joinToString("\n") { turn ->
             when (turn.role) {
                 ChatTurn.Role.USER -> "User: ${turn.text.take(260)}"
                 ChatTurn.Role.ROBOT -> "Assistant: ${turn.text.take(260)}"
@@ -519,6 +564,11 @@ object AgentOrchestrator {
                 }
                 ChatTurn.Role.SYSTEM -> "System: ${turn.text.take(180)}"
             }
+        }
+        return if (wasCompacted && BridgeStateHolder.agentMemories.value.isNotEmpty()) {
+            "[Earlier turns compacted; saved memories reloaded above]\n$formatted"
+        } else {
+            formatted
         }
     }
 
@@ -543,16 +593,16 @@ object AgentOrchestrator {
         }
     }
 
-    private fun trimScratchpad(scratchpad: StringBuilder, maxChars: Int) {
+    private fun trimScratchpad(scratchpad: StringBuilder, maxChars: Int): Boolean {
         val safeMax = maxChars.coerceAtLeast(1800)
-        if (scratchpad.length <= safeMax) return
+        if (scratchpad.length <= safeMax) return false
         val full = scratchpad.toString()
         val lines = full.lines()
         // Always keep the latest user line + most recent tool interactions within budget
         val userIdx = lines.indexOfLast { it.startsWith("User: ") }
         val userLine = if (userIdx >= 0) lines[userIdx] else ""
         val tail = mutableListOf<String>()
-        var used = userLine.length + 64
+        var used = userLine.length + 72
         for (i in lines.lastIndex downTo 0) {
             if (i == userIdx) continue
             val line = lines[i]
@@ -561,17 +611,21 @@ object AgentOrchestrator {
             used += line.length + 1
         }
         scratchpad.clear()
-        scratchpad.appendLine("[Older context trimmed to stay inside Gemini Nano token budget]")
+        scratchpad.appendLine("[Older context compacted; saved memories reloaded at start]")
         if (userLine.isNotBlank()) scratchpad.appendLine(userLine)
         for (line in tail) scratchpad.appendLine(line)
+        return true
     }
 
     @OptIn(ExperimentalGenAiApi::class)
-    private fun trimNativeHistory(history: MutableList<Content>, maxEntries: Int = 9) {
+    private fun trimNativeHistory(history: MutableList<Content>, maxEntries: Int = 9): Boolean {
         // Keep initial system+user entry (index 0) and most recent tool exchanges
+        var removed = false
         while (history.size > maxEntries) {
             history.removeAt(1)
+            removed = true
         }
+        return removed
     }
 
     private fun parseStructuredToolCall(raw: String): ParsedToolRequest? {

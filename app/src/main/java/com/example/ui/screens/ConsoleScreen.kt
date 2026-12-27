@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -208,25 +209,17 @@ fun ConsoleScreen(
             .widthIn(max = 720.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Bold Material 3 Expressive header with pill connectivity indicators & New chat
+        // Clean top bar: connectivity pills on the left, Threads & New actions on the right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f, fill = false)) {
-                Text(
-                    text = stringResource(R.string.label_console_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
-
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val bleColor = when (bleState.connectionState) {
                     BleConnectionState.READY -> semantic.green
@@ -247,16 +240,18 @@ fun ConsoleScreen(
                     onClick = onOpenBleTab,
                     shape = PillShape,
                     color = bleBg,
-                    modifier = Modifier.testTag("ble_status_pill")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("ble_status_pill")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 14.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(8.dp)
                                 .clip(PillShape)
                                 .background(bleColor)
                         )
@@ -275,7 +270,9 @@ fun ConsoleScreen(
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = bleColor
+                            color = bleColor,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -286,16 +283,18 @@ fun ConsoleScreen(
                     onClick = onOpenApiTab,
                     shape = PillShape,
                     color = apiBg,
-                    modifier = Modifier.testTag("api_status_pill")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("api_status_pill")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 14.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(8.dp)
                                 .clip(PillShape)
                                 .background(apiColor)
                         )
@@ -304,11 +303,18 @@ fun ConsoleScreen(
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = apiColor
+                            color = apiColor,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
+            }
 
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 IconButton(
                     onClick = { showThreadsSheet = true },
                     modifier = Modifier.testTag("threads_sheet_button")
@@ -327,7 +333,7 @@ fun ConsoleScreen(
                         onNewChat()
                     },
                     shape = PillShape,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -342,7 +348,12 @@ fun ConsoleScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text(stringResource(R.string.action_new_chat), style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = stringResource(R.string.action_new_chat),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
